@@ -162,6 +162,10 @@ uploads are blocked while a kick is pending).
 
 Obelisk upload marks the record in transit. Arrival on any server moves it there.
 
+While the player is online on the server that holds the record, the row's `name` (character name) and
+`tribe_name` are kept current (written when either changes, checked every 5 s). Other plugins read them to
+show offline players by name. Rows written before this existed fill in the next time the player is online.
+
 ### Verification (owning server only)
 
 Every `IntervalMinutes` (first run `StartupDelayMinutes` after boot) a server checks only the rows

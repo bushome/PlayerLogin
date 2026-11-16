@@ -100,6 +100,8 @@ namespace
 		bool spawn_blocked = false;            // stopped at login: never entered the world
 		unsigned long long data_player_id = 0; // PlayerDataID from saved data at login (pawn not spawned yet)
 		std::string last_name;                 // last known character name, for "Left" after an upload
+		std::string written_name;              // name and tribe last written to the characters row
+		std::string written_tribe;
 		bool had_data_at_login = false;// a character profile existed on this server when they joined
 		bool has_row = false;
 		std::string row_server;
@@ -431,6 +433,11 @@ namespace
 		" player_id BIGINT UNSIGNED NULL, last_seen BIGINT NOT NULL, removed_at BIGINT NOT NULL, reason VARCHAR(255) NOT NULL,"
 		" PRIMARY KEY (id), KEY idx_eos (eos_id)"
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+
+		// Character and tribe name, kept current while the player is online so other plugins can show
+		// offline players by name. Added by ALTER so databases created earlier get them too.
+		"ALTER TABLE characters ADD COLUMN IF NOT EXISTS name VARCHAR(128) NOT NULL DEFAULT ''",
+		"ALTER TABLE characters ADD COLUMN IF NOT EXISTS tribe_name VARCHAR(128) NOT NULL DEFAULT ''",
 	};
 
 	// Shared SQL for "this character now lives on this server".
@@ -465,6 +472,8 @@ namespace
 		entry.row_in_transit = false;
 		if (player_id)
 			entry.row_player_id = player_id;
+		entry.written_name.clear();
+		entry.written_tribe.clear();
 		PostClaim(eos, player_id, why);
 	}
 
@@ -747,6 +756,32 @@ namespace
 			Kick(pc, msg);
 	}
 
+	// Write the character and tribe name to this player's row when either changed. Only for a row
+	// that says the character lives here. On a failed write the cache is cleared so it is retried.
+	void SyncName(PlayerEntry& entry, const std::string& eos, AShooterPlayerController* pc)
+	{
+		if (!g_worker || entry.last_name.empty())
+			return;
+		const std::string tribe = ToStd(pc->GetTribeName());
+		if (entry.last_name == entry.written_name && tribe == entry.written_tribe)
+			return;
+		entry.written_name = entry.last_name;
+		entry.written_tribe = tribe;
+		g_worker->Post([eos, name = entry.last_name, tribe](Db& db)
+		{
+			if (db.Exec("UPDATE characters SET name='" + db.Esc(name) + "', tribe_name='" + db.Esc(tribe)
+				+ "' WHERE eos_id='" + db.Esc(eos) + "' AND server_key='" + db.Esc(g_server_key) + "'") >= 0)
+				return;
+			Log::GetLog()->error("Name update failed for {}: {}", eos, db.LastError());
+			g_game_queue.Post([eos]
+			{
+				auto it = g_players.find(eos);
+				if (it != g_players.end())
+					it->second.written_name.clear();
+			});
+		});
+	}
+
 	// Every 5 s: record characters that appeared through creation or a transfer download,
 	// and retry record loads that failed.
 	void Reconcile()
@@ -778,7 +813,10 @@ namespace
 
 			const bool home_here = entry.has_row && entry.row_server == g_server_key && !entry.row_in_transit;
 			if (home_here)
+			{
+				SyncName(entry, eos, pc);
 				return;
+			}
 
 			// Recorded elsewhere but joined with a character here = duplicate, handled at login.
 			if (entry.has_row && entry.row_server != g_server_key && entry.had_data_at_login)

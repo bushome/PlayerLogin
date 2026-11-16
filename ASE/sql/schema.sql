@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS characters (
     player_id   BIGINT UNSIGNED NULL,                 -- ARK PlayerDataID of the character
     in_transit  TINYINT(1)      NOT NULL DEFAULT 0,   -- 1 after an obelisk upload, cleared on arrival
     last_seen   BIGINT          NOT NULL,             -- updated on login, logout, claim
+    name        VARCHAR(128)    NOT NULL DEFAULT '',  -- character name, kept current while online
+    tribe_name  VARCHAR(128)    NOT NULL DEFAULT '',  -- tribe name, same
     created_at  BIGINT          NOT NULL,
     PRIMARY KEY (steam_id),
     KEY idx_verify (server_key, in_transit, last_seen)
