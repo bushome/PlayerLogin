@@ -10,7 +10,9 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace PlayerLogin
 {
@@ -50,6 +52,8 @@ namespace PlayerLogin
 		// Game thread, every 2 s: one POST per channel with something queued.
 		void Flush()
 		{
+			constexpr std::string_view open_fence = "```\n";
+			constexpr std::string_view close_fence = "\n```";
 			std::vector<std::pair<std::string, std::string>> sends; // url, payload
 			{
 				std::lock_guard lock(mutex_);
@@ -62,18 +66,20 @@ namespace PlayerLogin
 					while (!q.pending.empty())
 					{
 						const std::string& next = q.pending.front();
-						const std::string piece = "```\n" + next + "\n```";
-						if (body.size() + piece.size() + 1 > kMaxContent)
+						const size_t fenced_size = open_fence.size() + next.size() + close_fence.size();
+						if (body.size() + fenced_size + 1 > kMaxContent)
 						{
 							if (body.empty())
 							{
 								// Single oversized event: truncate rather than drop.
-								body = "```\n" + next.substr(0, kMaxContent - 12) + "\n```";
+								body.append(open_fence).append(next, 0, kMaxContent - 12).append(close_fence);
 								q.pending.pop_front();
 							}
 							break;
 						}
-						body += (body.empty() ? "" : "\n") + piece;
+						if (!body.empty())
+							body.push_back('\n');
+						body.append(open_fence).append(next).append(close_fence);
 						q.pending.pop_front();
 					}
 					if (q.dropped > 0 && body.size() + 64 < kMaxContent)

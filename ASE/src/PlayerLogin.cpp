@@ -490,7 +490,6 @@ namespace
 	enum class Gate
 	{
 		Spawn,               // normal
-		SpawnLocked,         // no character here, character recorded elsewhere: may download, can't create
 		Block                // banned or duplicate copy: don't spawn, show reason, disconnect
 	};
 
@@ -620,7 +619,7 @@ namespace
 
 		// No character here: they may be arriving by transfer (download), so say nothing now.
 		// Creation stays blocked; the message is shown only if they actually try to create.
-		return before_spawn ? Gate::SpawnLocked : Gate::Spawn;
+		return Gate::Spawn; // no character here, character recorded elsewhere: may download, can't create
 	}
 
 	void OnRecordLoaded(const std::string& sid, const LoginResult& r)
@@ -642,44 +641,38 @@ namespace
 
 	LoginResult FetchRecord(Db& db, const std::string& sid)
 	{
-			LoginResult r;
-			const std::string e = db.Esc(sid);
-			const std::string key = db.Esc(g_server_key);
+		const std::string player_key = db.Esc(sid);
+		const std::string server_key = db.Esc(g_server_key);
 
-			auto row = db.Query("SELECT server_key, player_id, in_transit, last_seen, UNIX_TIMESTAMP() FROM characters WHERE steam_id='" + e + "'");
-			auto ban = db.Query("SELECT expires, reason, DATE_FORMAT(FROM_UNIXTIME(expires), '%Y-%m-%d %H:%i') FROM bans"
-				" WHERE steam_id='" + e + "' AND (expires=0 OR expires>UNIX_TIMESTAMP())");
-			auto excl = db.Query("SELECT 1 FROM exclusions WHERE server_key='" + key + "'");
-			auto now = db.Query("SELECT UNIX_TIMESTAMP()");
+		// Start with one row, so players without a character or active ban still get the exclusion and clock.
+		const auto rows = db.Query(
+			"SELECT c.server_key, c.player_id, c.in_transit, c.last_seen,"
+			" b.expires, b.reason, DATE_FORMAT(FROM_UNIXTIME(b.expires), '%Y-%m-%d %H:%i'),"
+			" EXISTS(SELECT 1 FROM exclusions WHERE server_key='" + server_key + "'), UNIX_TIMESTAMP()"
+			" FROM (SELECT 1) AS login_request"
+			" LEFT JOIN characters AS c ON c.steam_id='" + player_key + "'"
+			" LEFT JOIN bans AS b ON b.steam_id='" + player_key + "' AND (b.expires=0 OR b.expires>UNIX_TIMESTAMP())");
+		if (!rows || rows->empty())
+		{
+			Log::GetLog()->error("Record load failed for {}: {}", sid, db.LastError());
+			return {};
+		}
 
-			if (row && ban && excl && now)
-			{
-				r.ok = true;
-				r.excluded = !excl->empty();
-				r.now = now->empty() ? 0 : ToI64((*now)[0][0]);
-				if (!row->empty())
-				{
-					const DbRow& x = (*row)[0];
-					r.has_row = true;
-					r.server = x[0].value_or("");
-					r.player_id = ToU64(x[1]);
-					r.in_transit = ToI64(x[2]) != 0;
-					r.last_seen = ToI64(x[3]);
-				}
-				if (!ban->empty())
-				{
-					const DbRow& b = (*ban)[0];
-					r.banned = true;
-					r.ban_expires = ToI64(b[0]);
-					r.ban_reason = b[1].value_or("");
-					r.ban_expires_text = b[2].value_or("");
-				}
-			}
-			else
-			{
-				Log::GetLog()->error("Record load failed for {}: {}", sid, db.LastError());
-			}
-			return r;
+		const DbRow& row = rows->front();
+		LoginResult record;
+		record.ok = true;
+		record.has_row = row[0].has_value();
+		record.server = row[0].value_or("");
+		record.player_id = ToU64(row[1]);
+		record.in_transit = ToI64(row[2]) != 0;
+		record.last_seen = ToI64(row[3]);
+		record.banned = row[4].has_value();
+		record.ban_expires = ToI64(row[4]);
+		record.ban_reason = row[5].value_or("");
+		record.ban_expires_text = row[6].value_or("");
+		record.excluded = ToI64(row[7]) != 0;
+		record.now = ToI64(row[8]);
+		return record;
 	}
 
 	void QueueRecordLoad(const std::string& sid)
@@ -688,8 +681,8 @@ namespace
 			return;
 		g_worker->Post([sid](Db& db)
 		{
-			LoginResult r = FetchRecord(db, sid);
-			g_game_queue.Post([sid, r] { OnRecordLoaded(sid, r); });
+			LoginResult record = FetchRecord(db, sid);
+			g_game_queue.Post([sid, record = std::move(record)] { OnRecordLoaded(sid, record); });
 		});
 	}
 
@@ -918,7 +911,7 @@ namespace
 		const fs::path dir = g_profile_dir;
 		const VerifyConfig vc = g_cfg.verify;
 
-		g_worker->Post([online, dir, vc](Db& db)
+		g_worker->Post([online = std::move(online), dir, vc](Db& db)
 		{
 			// Safety: never act on a profile folder that doesn't look like a live save.
 			std::error_code ec;
@@ -1028,10 +1021,13 @@ bool Hook_AShooterGameMode_HandleNewPlayer_Implementation(AShooterGameMode* _thi
 	// If the database doesn't answer, fall back to the background load after spawning.
 	const LoginResult r = FetchRecord(CmdDb(), sid);
 
-	std::vector<std::string> join_lines{ std::string("[Character Here] ") + (entry.had_data_at_login ? "yes" : "no") };
-	if (r.ok && r.has_row && r.in_transit && r.server != g_server_key)
-		join_lines.push_back("[Arriving From] " + r.server + " (transfer)");
-	g_discord.Post(Channel::Logins, PlayerEvent("Joined", pc, sid, join_lines, saved_name));
+	if (g_discord.Enabled(Channel::Logins))
+	{
+		std::vector<std::string> join_lines{ std::string("[Character Here] ") + (entry.had_data_at_login ? "yes" : "no") };
+		if (r.ok && r.has_row && r.in_transit && r.server != g_server_key)
+			join_lines.push_back("[Arriving From] " + r.server + " (transfer)");
+		g_discord.Post(Channel::Logins, PlayerEvent("Joined", pc, sid, join_lines, saved_name));
+	}
 	if (!r.ok)
 	{
 		const bool result = AShooterGameMode_HandleNewPlayer_Implementation_original(_this, pc, player_data, character, is_from_login);
@@ -1065,8 +1061,9 @@ void Hook_AShooterGameMode_Logout(AShooterGameMode* _this, AController* exiting)
 		if (it != g_players.end())
 		{
 			const PlayerEntry& entry = it->second;
-			g_discord.Post(Channel::Logins, PlayerEvent("Left", static_cast<AShooterPlayerController*>(exiting), sid,
-				{ "[Session] " + Duration(std::chrono::steady_clock::now() - entry.joined_at) }, entry.last_name));
+			if (g_discord.Enabled(Channel::Logins))
+				g_discord.Post(Channel::Logins, PlayerEvent("Left", static_cast<AShooterPlayerController*>(exiting), sid,
+					{ "[Session] " + Duration(std::chrono::steady_clock::now() - entry.joined_at) }, entry.last_name));
 			if (!g_this_excluded && entry.has_row && entry.row_server == g_server_key && g_worker)
 			{
 				// Touch last_seen so the verification grace window starts at logout.
