@@ -200,8 +200,8 @@ git submodule update --init --recursive
    `config.commented.json` and `PluginInfo.json`, the whole plugin folder. It also writes `ASA/out/PlayerLogin.dll.arkapi`
    for AsaApi's hot reload.
 
-The project links `extern/AsaApi/out_lib/AsaApi.lib`, which ships in the AsaApi repo. If it's missing, build
-`extern/AsaApi/AsaApi.sln` (Release, x64) or copy `AsaApi.lib` from the Lib folder of the AsaApi release zip.
+The project links `extern/AsaApi/out_lib/AsaApi.lib`, which is not in the AsaApi repo: build
+`extern/AsaApi/AsaApi.sln` (Release, x64) or copy `AsaApi.lib` from the [AsaApi release](https://github.com/bushome/AsaApi/releases).
 To build against a newer AsaApi: `cd ASA/extern/AsaApi && git pull`, then commit the submodule bump.
 
 ### Layout
