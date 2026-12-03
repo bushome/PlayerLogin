@@ -989,7 +989,8 @@ namespace
 
 DECLARE_HOOK(AShooterGameMode_HandleNewPlayer_Implementation, bool, AShooterGameMode*, AShooterPlayerController*, UPrimalPlayerData*, AShooterCharacter*, bool);
 DECLARE_HOOK(AShooterGameMode_Logout, void, AShooterGameMode*, AController*);
-// The config struct is passed by value in ASE; on x64 that arrives as a pointer to the caller's copy.
+// Aquatica PDB 1ea687d3-de66-46b6-9539-7c3a51eb5a46 age 1: the 184-byte config travels by
+// value as a pointer to the caller's copy on MSVC x64. Reverify the signature on game updates.
 DECLARE_HOOK(AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation, void, AShooterPlayerState*, FPrimalPlayerCharacterConfigStructReplicated*);
 DECLARE_HOOK(AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation, void, AShooterPlayerController*, UPrimalInventoryComponent*);
 
@@ -1452,12 +1453,32 @@ namespace
 	}
 
 	// Everything that needs a valid config: database worker, hooks, commands and the tick.
-	void StartPlugin()
+	bool StartPlugin()
 	{
+		if (g_alive)
+			return true;
 		ApplyDiscordUrls();
 
 		g_worker = std::make_unique<DbWorker>(g_cfg.db);
 		g_worker->Start();
+		auto& hooks = ArkApi::GetHooks();
+		const bool login_installed = hooks.SetHook(kHookLogin, &Hook_AShooterGameMode_HandleNewPlayer_Implementation, &AShooterGameMode_HandleNewPlayer_Implementation_original);
+		const bool logout_installed = login_installed && hooks.SetHook(kHookLogout, &Hook_AShooterGameMode_Logout, &AShooterGameMode_Logout_original);
+		const bool create_installed = logout_installed && hooks.SetHook(kHookCreate, &Hook_AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation, &AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation_original);
+		const bool upload_installed = create_installed && hooks.SetHook(kHookUpload, &Hook_AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation, &AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation_original);
+		if (!upload_installed)
+		{
+			if (create_installed)
+				hooks.DisableHook(kHookCreate, &Hook_AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation);
+			if (logout_installed)
+				hooks.DisableHook(kHookLogout, &Hook_AShooterGameMode_Logout);
+			if (login_installed)
+				hooks.DisableHook(kHookLogin, &Hook_AShooterGameMode_HandleNewPlayer_Implementation);
+			g_worker->Stop();
+			g_worker.reset();
+			return false;
+		}
+		g_alive = true;
 		g_worker->Post([](Db& db)
 		{
 			for (const char* sql : kSchema)
@@ -1466,14 +1487,6 @@ namespace
 					Log::GetLog()->error("PlayerLogin: schema setup failed: {}", db.LastError());
 			}
 		});
-
-		g_alive = true;
-
-		auto& hooks = ArkApi::GetHooks();
-		hooks.SetHook(kHookLogin, &Hook_AShooterGameMode_HandleNewPlayer_Implementation, &AShooterGameMode_HandleNewPlayer_Implementation_original);
-		hooks.SetHook(kHookLogout, &Hook_AShooterGameMode_Logout, &AShooterGameMode_Logout_original);
-		hooks.SetHook(kHookCreate, &Hook_AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation, &AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation_original);
-		hooks.SetHook(kHookUpload, &Hook_AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation, &AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation_original);
 
 		auto& commands = ArkApi::GetCommands();
 		for (const wchar_t* c : kCommands)
@@ -1485,6 +1498,7 @@ namespace
 		g_world_ready = false;
 		g_tick = 0;
 		commands.AddOnTimerCallback(L"PlayerLogin_Tick", &Tick);
+		return true;
 	}
 
 	bool SameDb(const DbConfig& a, const DbConfig& b)
@@ -1520,7 +1534,8 @@ namespace
 		if (!g_alive)
 		{
 			g_cfg = std::move(next);
-			StartPlugin();
+			if (!StartPlugin())
+				return { false, "PlayerLogin: required hooks unavailable, plugin did not start" };
 			Log::GetLog()->info("PlayerLogin: config loaded, plugin started");
 			return { true, "PlayerLogin: config loaded, plugin started" };
 		}
@@ -1599,7 +1614,8 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 		return;
 	}
 
-	StartPlugin();
+	if (!StartPlugin())
+		Log::GetLog()->error("PlayerLogin: required hooks unavailable, plugin did not start");
 }
 
 extern "C" __declspec(dllexport) void Plugin_Unload()
