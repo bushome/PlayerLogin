@@ -141,11 +141,13 @@ platform shows as `[Account Name (<raw value>)]` so it can be added to `AccountL
 
 ## Behavior
 
-The record is checked at login, before the character spawns (one primary-key query on the game thread).
+The engine's pre-login checks run first. A database worker then reads the character and ban record while the connection
+waits. The spawn hook consumes that result once. An unavailable or timed-out lookup rejects the connection with a retry
+message. Pending lookups time out after 10 seconds, and an approved result expires after 30 seconds if spawn has not started.
 
 | Situation on login | Result |
 |---|---|
-| Banned | Never spawns. Held on character creation; a "Login refused" dialog shows the reason and OK returns them to the main menu (server kick ~23 s later if left open) |
+| Banned | The pre-login result returns the configured ban reason before character spawn |
 | No record, has character here | Recorded here (backfill) |
 | No record, no character here | Free to create or download; recorded once the character exists |
 | Recorded here | Normal login; record refreshed, in-transit cleared |
@@ -156,9 +158,8 @@ The plugin never opens the "Download ARK Survivor" screen itself; that only appe
 
 ASA's kick drops the client with "lost connection" and no reason, so the reason is always shown first:
 a center-screen dialog (the game's own notification dialog) plus a chat message. Blocked creations get a
-"Character creation blocked" dialog whose OK keeps them on the creation screen. If the database doesn't answer at login,
-the player spawns normally and the record is applied in the background (in-world kick after 4 s;
-uploads are blocked while a kick is pending).
+"Character creation blocked" dialog whose OK keeps them on the creation screen. Uploads remain blocked while an
+in-game kick is pending.
 
 Obelisk upload marks the record in transit. Arrival on any server moves it there.
 
@@ -198,7 +199,8 @@ git submodule update --init --recursive
    vcpkg (manifest mode, `vcpkg.json`) installs libmariadb and fmt on the first build.
 2. The build assembles `ASA/out/PlayerLogin/`: `PlayerLogin.dll`, `PlayerLogin.pdb`, `config.json`,
    `config.commented.json` and `PluginInfo.json`, the whole plugin folder. It also writes `ASA/out/PlayerLogin.dll.arkapi`
-   for AsaApi's hot reload.
+   for release staging. Restart the server to replace the DLL while it owns native pre-login delegates.
+   `playerlogin.reload` continues to apply configuration changes.
 
 The project links `extern/AsaApi/out_lib/AsaApi.lib`, which is not in the AsaApi repo: build
 `extern/AsaApi/AsaApi.sln` (Release, x64) or copy `AsaApi.lib` from the [AsaApi release](https://github.com/bushome/AsaApi/releases).
