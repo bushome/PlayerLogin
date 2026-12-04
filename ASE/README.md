@@ -185,7 +185,7 @@ Reset returning players by hand (`playerlogin.reset`), and when retiring a map c
 **Shared API checkout (optional):** the project builds against `extern\AseApi` by default. To build several plugins against one shared AseApi checkout instead, set the MSBuild property `AseApiDir` to that folder, for example in a `Directory.Build.props` placed above the repo; the submodule then doesn't need to be checked out.
 
 `ASE/` is a self-contained Visual Studio solution. The server API is the
-[AseApi, Aquatica build](https://github.com/bushome/AseApi) submodule at `ASE/extern/AseApi`, which ships a prebuilt
+[AseApi, Aquatica build](https://github.com/bushome/AseApi-Aquatica) submodule at `ASE/extern/AseApi`, which ships a prebuilt
 `out_lib/ArkApi.lib`, so there is nothing to build there. Clone with submodules:
 ```
 git clone --recurse-submodules https://github.com/bushome/PlayerLogin.git

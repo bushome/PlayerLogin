@@ -9,13 +9,11 @@
 //  - Bans (timed / permanent) enforced at login and by a periodic sweep.
 //  - Profile verification: each server removes records it owns whose character profile is gone.
 //
-// Pre-login lookups have a dedicated database worker. A separate worker handles record writes
-// and verification. Results return through GameQueue, drained by the game-thread timer.
-// Admin/RCON commands use their own game-thread connection (single-row primary-key
-// statements, issued only when an admin or the Discord bot runs a command).
+// Login checks and admin/RCON commands use the game-thread database connection.
+// Background record loads, writes and verification use a separate worker. Results return
+// through GameQueue, drained by the game-thread timer.
 
 #include <API/ARK/Ark.h>
-#include "Delegates/Delegate.h"
 #include <Timer.h>
 #include <Logger/Logger.h>
 #include <json.hpp>
@@ -43,12 +41,6 @@
 #ifndef PROJECT_NAME
 #define PROJECT_NAME "PlayerLogin" // the project file defines it from $(ProjectName)
 #endif
-
-// Allocate delegate IDs in the engine's namespace.
-uint64 FDelegateHandle::GenerateNewID()
-{
-	return NativeCall<uint64>(nullptr, "FDelegateHandle.GenerateNewID()");
-}
 
 namespace fs = std::filesystem;
 using namespace PlayerLogin;
@@ -132,8 +124,7 @@ namespace
 	bool g_this_excluded = false;     // game thread
 
 	std::unique_ptr<DbWorker> g_worker;
-	std::unique_ptr<DbWorker> g_admission_worker;
-	std::unique_ptr<Db> g_cmd_db;     // game-thread connection for admin/RCON commands
+	std::unique_ptr<Db> g_cmd_db;     // game-thread connection for login and admin/RCON
 	GameQueue g_game_queue;
 	Discord g_discord;
 	std::unordered_map<std::string, PlayerEntry> g_players; // keyed by lower-case EOS ID
@@ -635,7 +626,12 @@ namespace
 	LoginResult FetchRecord(Db& db, const std::string& eos, const std::string& server)
 	{
 		const std::string player_key = db.Esc(eos);
-		const std::string server_key = db.Esc(server);
+		const std::string server_key = player_key.empty() ? std::string{} : db.Esc(server);
+		if (player_key.empty() || server_key.empty())
+		{
+			Log::GetLog()->error("Could not prepare PlayerLogin record lookup for {}: {}", eos, db.LastError());
+			return {};
+		}
 
 		// Start with one row, so players without a character or active ban still get the exclusion and clock.
 		const auto rows = db.Query(
@@ -679,133 +675,9 @@ namespace
 		});
 	}
 
-	using PreLoginComplete = TDelegate<void(const FString&)>;
-	using AdmissionClock = std::chrono::steady_clock;
-	constexpr size_t kMaxPendingAdmissions = 128;
-	constexpr auto kAdmissionDeadline = std::chrono::seconds(10);
-	constexpr auto kTicketLifetime = std::chrono::seconds(30);
 	constexpr const char* kAdmissionUnavailable = "Character records are temporarily unavailable. Please reconnect in a moment.";
-	constexpr const char* kPreLoginHook =
-		"AGameModeBase.PreLoginAsync(FString&,FString&,FUniqueNetIdRepl&,TDelegate<void__cdecl(FString&)>)";
 
-	struct Admission
-	{
-		TWeakObjectPtr<AGameModeBase> mode;
-		PreLoginComplete complete;
-		AdmissionClock::time_point deadline;
-		uint64_t attempt = 0;
-		std::optional<LoginResult> record;
-	};
-	std::unordered_map<std::string, Admission> g_admissions;
-	uint64_t g_admission_attempt = 0;
-
-	void RejectAdmission(const PreLoginComplete& complete, const std::string& reason)
-	{
-		complete.ExecuteIfBound(ToF(reason));
-	}
-
-	void ExpireAdmissions(bool stopping = false)
-	{
-		const auto now = AdmissionClock::now();
-		std::vector<PreLoginComplete> rejected;
-		for (auto it = g_admissions.begin(); it != g_admissions.end();)
-		{
-			if (!stopping && it->second.deadline > now && it->second.mode.Get())
-			{
-				++it;
-				continue;
-			}
-			if (!it->second.record)
-				rejected.push_back(std::move(it->second.complete));
-			it = g_admissions.erase(it);
-		}
-		for (auto& complete : rejected)
-			RejectAdmission(complete, kAdmissionUnavailable);
-	}
-
-	void InvalidateAdmission(const std::string& eos)
-	{
-		auto admission = g_admissions.extract(eos);
-		if (admission && !admission.mapped().record)
-			RejectAdmission(admission.mapped().complete, kAdmissionUnavailable);
-	}
-
-	void CompleteAdmission(const std::string& eos, uint64_t attempt, LoginResult record)
-	{
-		auto found = g_admissions.find(eos);
-		if (found == g_admissions.end() || found->second.attempt != attempt || found->second.record)
-			return;
-
-		auto complete = std::move(found->second.complete);
-		if (!found->second.mode.Get())
-		{
-			g_admissions.erase(found);
-			RejectAdmission(complete, kAdmissionUnavailable);
-			return;
-		}
-		if (!record.ok || found->second.deadline <= AdmissionClock::now() || record.banned)
-		{
-			const std::string reason = record.ok && record.banned ?
-				BanMessage(record.ban_expires, record.ban_expires_text, record.ban_reason) : kAdmissionUnavailable;
-			g_admissions.erase(found);
-			RejectAdmission(complete, reason);
-			if (record.ok && record.banned)
-				g_discord.Post(Channel::Moderation, "[Event] Banned login refused\n[Server] " + g_server_key +
-					"\n[EOS] " + eos + "\n[Reason] " + record.ban_reason);
-			return;
-		}
-
-		// The engine may advance the connection before ExecuteIfBound returns.
-		found->second.record.emplace(std::move(record));
-		found->second.deadline = AdmissionClock::now() + kTicketLifetime;
-		complete.ExecuteIfBound(FString());
-	}
-
-	void BeginAdmission(AGameModeBase* mode, const std::string& eos, PreLoginComplete complete)
-	{
-		if (g_server_key.empty() || !g_admission_worker || !IsEosId(eos) ||
-		    g_admissions.size() >= kMaxPendingAdmissions || g_admissions.contains(eos))
-		{
-			RejectAdmission(complete, kAdmissionUnavailable);
-			return;
-		}
-
-		const auto attempt = ++g_admission_attempt;
-		const auto deadline = AdmissionClock::now() + kAdmissionDeadline;
-		g_admissions.emplace(eos, Admission{GetWeakReference(mode), std::move(complete), deadline, attempt, {}});
-		try
-		{
-			if (g_admission_worker->TryPost([eos, attempt, deadline, server = g_server_key](Db& db)
-			{
-				if (AdmissionClock::now() >= deadline)
-					return;
-				LoginResult record = FetchRecord(db, eos, server);
-				g_game_queue.Post([eos, attempt, record = std::move(record)]() mutable
-				{
-					CompleteAdmission(eos, attempt, std::move(record));
-				});
-			}, kMaxPendingAdmissions))
-				return;
-		}
-		catch (const std::exception& error)
-		{
-			Log::GetLog()->error("Could not queue PlayerLogin admission: {}", error.what());
-		}
-		InvalidateAdmission(eos);
-	}
-
-	std::optional<LoginResult> TakeAdmission(const std::string& eos, AGameModeBase* mode)
-	{
-		auto found = g_admissions.find(eos);
-		if (found == g_admissions.end() || !found->second.record || found->second.mode.Get() != mode)
-			return std::nullopt;
-		auto admission = g_admissions.extract(found);
-		if (admission.mapped().deadline <= AdmissionClock::now())
-			return std::nullopt;
-		return std::move(admission.mapped().record);
-	}
-
-	// Game-thread connection used by explicit admin/RCON commands.
+	// Game-thread connection used by login checks and admin/RCON commands.
 	Db& CmdDb()
 	{
 		if (!g_cmd_db)
@@ -1115,53 +987,10 @@ namespace
 // Hooks
 // ---------------------------------------------------------------------------------------------
 
-DECLARE_HOOK(AGameModeBase_PreLoginAsync, void, AGameModeBase*, const FString&, const FString&,
-	const FUniqueNetIdRepl&, const PreLoginComplete&);
 DECLARE_HOOK(AShooterGameMode_HandleNewPlayer_Implementation, bool, AShooterGameMode*, AShooterPlayerController*, UPrimalPlayerData*, AShooterCharacter*, bool);
 DECLARE_HOOK(AShooterGameMode_Logout, void, AShooterGameMode*, AController*);
 DECLARE_HOOK(AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation, void, AShooterPlayerState*, FPrimalPlayerCharacterConfigStructReplicated*);
 DECLARE_HOOK(AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation, void, AShooterPlayerController*, UPrimalInventoryComponent*, int);
-
-void Hook_AGameModeBase_PreLoginAsync(AGameModeBase* mode, const FString& options, const FString& address,
-	const FUniqueNetIdRepl& unique_id, const PreLoginComplete& complete)
-{
-	if (!g_alive || !mode)
-	{
-		AGameModeBase_PreLoginAsync_original(mode, options, address, unique_id, complete);
-		return;
-	}
-	if (!OnGameThread())
-	{
-		complete.ExecuteIfBound(ToF(kAdmissionUnavailable));
-		return;
-	}
-
-	if (!mode->IsA(AShooterGameMode::GetPrivateStaticClass()))
-	{
-		AGameModeBase_PreLoginAsync_original(mode, options, address, unique_id, complete);
-		return;
-	}
-
-	FString identity;
-	const_cast<FUniqueNetIdRepl&>(unique_id).ToString(&identity);
-	const std::string eos = Lower(ToStd(identity));
-	const auto engine_checked = PreLoginComplete::CreateLambda(
-		[mode_ref = GetWeakReference(mode), eos, complete](const FString& error) mutable
-		{
-			if (!OnGameThread() || !g_alive)
-			{
-				RejectAdmission(complete, kAdmissionUnavailable);
-				return;
-			}
-			if (!error.IsEmpty())
-				complete.ExecuteIfBound(error);
-			else if (auto* current_mode = mode_ref.Get())
-				BeginAdmission(current_mode, eos, complete);
-			else
-				RejectAdmission(complete, kAdmissionUnavailable);
-		});
-	AGameModeBase_PreLoginAsync_original(mode, options, address, unique_id, engine_checked);
-}
 
 bool Hook_AShooterGameMode_HandleNewPlayer_Implementation(AShooterGameMode* _this, AShooterPlayerController* pc,
 	UPrimalPlayerData* player_data, AShooterCharacter* character, bool is_from_login)
@@ -1172,10 +1001,19 @@ bool Hook_AShooterGameMode_HandleNewPlayer_Implementation(AShooterGameMode* _thi
 		return false;
 
 	const std::string eos = EosOf(pc);
-	const auto ticket = TakeAdmission(eos, _this);
-	if (!ticket)
+	LoginResult record;
+	try
 	{
-		Log::GetLog()->warn("Login reached spawn without a current admission record for {}", eos);
+		if (!g_server_key.empty() && IsEosId(eos))
+			record = FetchRecord(CmdDb(), eos, g_server_key);
+	}
+	catch (const std::exception& error)
+	{
+		Log::GetLog()->error("PlayerLogin admission lookup failed for {}: {}", eos, error.what());
+	}
+	if (!record.ok)
+	{
+		Log::GetLog()->warn("Spawn blocked without a character record check for {}", eos);
 		auto controller = GetWeakReference(pc);
 		API::Timer::Get().DelayExecute([controller]() mutable
 		{
@@ -1197,16 +1035,14 @@ bool Hook_AShooterGameMode_HandleNewPlayer_Implementation(AShooterGameMode* _thi
 	}
 	entry.last_name = saved_name;
 
-	const LoginResult& r = *ticket;
-
 	if (g_discord.Enabled(Channel::Logins))
 	{
 		std::vector<std::string> join_lines{ std::string("[Character Here] ") + (entry.had_data_at_login ? "yes" : "no") };
-		if (r.ok && r.has_row && r.in_transit && r.server != g_server_key)
-			join_lines.push_back("[Arriving From] " + r.server + " (transfer)");
+		if (record.has_row && record.in_transit && record.server != g_server_key)
+			join_lines.push_back("[Arriving From] " + record.server + " (transfer)");
 		g_discord.Post(Channel::Logins, PlayerEvent("Joined", pc, eos, join_lines, saved_name));
 	}
-	const Gate gate = ApplyRecord(eos, pc, g_players[eos], r, true);
+	const Gate gate = ApplyRecord(eos, pc, entry, record, true);
 	if (gate == Gate::Block)
 	{
 		// Banned, or a duplicate copy of a character recorded elsewhere: never spawn it.
@@ -1390,7 +1226,6 @@ namespace
 		if (n < 0)
 			return "Database error: " + db.LastError();
 
-		InvalidateAdmission(eos);
 		// Kick right away if they're on this server; other servers pick it up within a minute.
 		if (AShooterPlayerController* pc = AsaApi::GetApiUtils().FindPlayerFromEOSID(ToF(eos)))
 		{
@@ -1425,7 +1260,6 @@ namespace
 		const long long n = db.Exec("DELETE FROM bans WHERE eos_id='" + eos + "'");
 		if (n < 0)
 			return "Database error: " + db.LastError();
-		InvalidateAdmission(eos);
 		Log::GetLog()->info("{} unbanned {}", by, eos);
 		if (n > 0)
 			g_discord.Post(Channel::Moderation, "[Event] Unban\n[EOS] " + eos + "\n[By] " + by + " on " + g_server_key
@@ -1469,7 +1303,6 @@ namespace
 		if (n < 0)
 			return "Database error: " + db.LastError();
 
-		InvalidateAdmission(eos);
 		auto it = g_players.find(eos);
 		if (it != g_players.end())
 		{
@@ -1558,14 +1391,7 @@ namespace
 		Log::GetLog()->info("PlayerLogin: this server is '{}', profiles in {}", g_server_key, g_profile_dir.string());
 
 		auto& timer = API::Timer::Get();
-		timer.RecurringExecute(L"PlayerLogin_Drain", []
-		{
-			if (g_alive)
-			{
-				ExpireAdmissions();
-				g_game_queue.Drain();
-			}
-		}, 1, -1, false);
+		timer.RecurringExecute(L"PlayerLogin_Drain", [] { if (g_alive) g_game_queue.Drain(); }, 1, -1, false);
 		timer.RecurringExecute(L"PlayerLogin_Discord", [] { if (g_alive) g_discord.Flush(); }, 2, -1, false);
 		timer.RecurringExecute(L"PlayerLogin_Kicks", [] { if (g_alive) ProcessKicks(); }, 1, -1, false);
 		timer.RecurringExecute(L"PlayerLogin_Reconcile", [] { if (g_alive) Reconcile(); }, 5, -1, false);
@@ -1609,7 +1435,6 @@ namespace
 {
 	const wchar_t* kReloadCommand = L"playerlogin.reload";
 	bool g_initialized = false;
-	bool g_prelogin_hook = false;
 	bool g_login_hook = false;
 	bool g_logout_hook = false;
 	bool g_create_hook = false;
@@ -1630,9 +1455,6 @@ namespace
 	{
 		ApplyDiscordUrls();
 
-		g_admission_worker = std::make_unique<DbWorker>(g_cfg.db);
-		g_admission_worker->Start();
-
 		g_worker = std::make_unique<DbWorker>(g_cfg.db);
 		g_worker->Start();
 		g_worker->Post([](Db& db)
@@ -1645,13 +1467,12 @@ namespace
 		});
 
 		auto& hooks = AsaApi::GetHooks();
-		g_prelogin_hook = hooks.SetHook(kPreLoginHook, &Hook_AGameModeBase_PreLoginAsync, &AGameModeBase_PreLoginAsync_original);
 		g_login_hook = hooks.SetHook(kHookLogin, &Hook_AShooterGameMode_HandleNewPlayer_Implementation, &AShooterGameMode_HandleNewPlayer_Implementation_original);
 		g_logout_hook = hooks.SetHook(kHookLogout, &Hook_AShooterGameMode_Logout, &AShooterGameMode_Logout_original);
 		g_create_hook = hooks.SetHook(kHookCreate, &Hook_AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation, &AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation_original);
 		g_upload_hook = hooks.SetHook(kHookUpload, &Hook_AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation, &AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation_original);
-		if (!g_prelogin_hook || !g_login_hook || !g_logout_hook || !g_create_hook || !g_upload_hook)
-			throw std::runtime_error("could not install the complete pre-login, login, logout, creation and upload hook set");
+		if (!g_login_hook || !g_logout_hook || !g_create_hook || !g_upload_hook)
+			throw std::runtime_error("could not install the complete login, logout, creation and upload hook set");
 
 		auto& commands = AsaApi::GetCommands();
 		for (const wchar_t* c : kCommands)
@@ -1778,8 +1599,6 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	if (g_initialized)
 		return;
 	Log::Get().Init(PROJECT_NAME);
-	GetAddress(std::string("FDelegateHandle.GenerateNewID()"));
-	GetAddress(std::string("FUniqueNetIdWrapper.ToString()"));
 
 	// Registered first and kept even if config.json is broken, so it can be fixed without a restart.
 	auto& commands = AsaApi::GetCommands();
@@ -1809,8 +1628,6 @@ namespace
 		g_game_thread.store(0);
 
 		auto& hooks = AsaApi::GetHooks();
-		if (std::exchange(g_prelogin_hook, false))
-			hooks.DisableHook(kPreLoginHook, &Hook_AGameModeBase_PreLoginAsync);
 		if (std::exchange(g_login_hook, false))
 			hooks.DisableHook(kHookLogin, &Hook_AShooterGameMode_HandleNewPlayer_Implementation);
 		if (std::exchange(g_logout_hook, false))
@@ -1828,8 +1645,6 @@ namespace
 
 		API::Timer::Get().UnloadAllTimers();
 		// The database worker drains its queued writes before closing.
-		ExpireAdmissions(true);
-		g_admission_worker.reset();
 		g_worker.reset();
 		g_cmd_db.reset();
 		g_game_queue.Clear();

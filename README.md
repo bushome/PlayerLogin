@@ -29,7 +29,7 @@ No new feature sets will be added beyond what is presented here.
 | Folder | Game | Server API (submodule) | Player key |
 |---|---|---|---|
 | [`ASA`](ASA/README.md) | ARK: Survival Ascended | [AsaApi](https://github.com/bushome/AsaApi) at `ASA/extern/AsaApi` | EOS ID |
-| [`ASE`](ASE/README.md) | ARK: Survival Evolved | [AseApi, Aquatica build](https://github.com/bushome/AseApi) at `ASE/extern/AseApi` | SteamID64 |
+| [`ASE`](ASE/README.md) | ARK: Survival Evolved | [AseApi, Aquatica build](https://github.com/bushome/AseApi-Aquatica) at `ASE/extern/AseApi` | SteamID64 |
 
 Each folder is a self-contained Visual Studio solution. Clone with submodules:
 

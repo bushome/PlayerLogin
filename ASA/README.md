@@ -141,13 +141,13 @@ platform shows as `[Account Name (<raw value>)]` so it can be added to `AccountL
 
 ## Behavior
 
-The engine's pre-login checks run first. A database worker then reads the character and ban record while the connection
-waits. The spawn hook consumes that result once. An unavailable or timed-out lookup rejects the connection with a retry
-message. Pending lookups time out after 10 seconds, and an approved result expires after 30 seconds if spawn has not started.
+After the engine's login checks, PlayerLogin queries the character and ban record on the game thread before spawn.
+An unavailable record check blocks spawn and disconnects the player so they can retry. Background record writes,
+reconciliation and verification still run on the database worker.
 
 | Situation on login | Result |
 |---|---|
-| Banned | The pre-login result returns the configured ban reason before character spawn |
+| Banned | Spawn is blocked, and the login refusal dialog shows the configured ban reason |
 | No record, has character here | Recorded here (backfill) |
 | No record, no character here | Free to create or download; recorded once the character exists |
 | Recorded here | Normal login; record refreshed, in-transit cleared |
@@ -199,7 +199,7 @@ git submodule update --init --recursive
    vcpkg (manifest mode, `vcpkg.json`) installs libmariadb and fmt on the first build.
 2. The build assembles `ASA/out/PlayerLogin/`: `PlayerLogin.dll`, `PlayerLogin.pdb`, `config.json`,
    `config.commented.json` and `PluginInfo.json`, the whole plugin folder. It also writes `ASA/out/PlayerLogin.dll.arkapi`
-   for release staging. Restart the server to replace the DLL while it owns native pre-login delegates.
+   for release staging. Restart the server to replace the DLL.
    `playerlogin.reload` continues to apply configuration changes.
 
 The project links `extern/AsaApi/out_lib/AsaApi.lib`, which is not in the AsaApi repo: build

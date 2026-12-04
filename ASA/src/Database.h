@@ -1,6 +1,6 @@
 #pragma once
 // Thin MariaDB Connector/C wrapper plus a single background worker thread.
-// Every query in the plugin runs on the worker; hooks only queue jobs.
+// Login and admin commands use a separate connection on the game thread.
 
 #include <mysql/mysql.h> // vcpkg libmariadb installs headers under include/mysql
 
@@ -204,19 +204,13 @@ namespace PlayerLogin
 
 		void Post(Job job)
 		{
-			TryPost(std::move(job), static_cast<size_t>(-1));
-		}
-
-		bool TryPost(Job job, size_t limit)
-		{
 			{
 				std::lock_guard lock(mutex_);
-				if (stop_ || jobs_.size() >= limit)
-					return false;
+				if (stop_)
+					return;
 				jobs_.push_back(std::move(job));
 			}
 			cv_.notify_one();
-			return true;
 		}
 
 	private:
