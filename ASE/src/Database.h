@@ -1,17 +1,19 @@
 #pragma once
 // Thin MariaDB Connector/C wrapper plus a single background worker thread.
-// Every query in the plugin runs on the worker; hooks only queue jobs.
+// Synchronous game-thread operations use their own connection.
 
-#include <mysql/mysql.h> // vcpkg libmariadb installs headers under include/mysql
+#include "MysqlGuards.h"
+#include "PluginGuards.h"
 
 #include <condition_variable>
-#include <cstring>
 #include <deque>
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace PlayerLogin
@@ -32,7 +34,6 @@ namespace PlayerLogin
 	{
 	public:
 		explicit Db(DbConfig cfg) : cfg_(std::move(cfg)) {}
-		~Db() { Close(); }
 
 		Db(const Db&) = delete;
 		Db& operator=(const Db&) = delete;
@@ -41,48 +42,38 @@ namespace PlayerLogin
 
 		bool Connect()
 		{
-			Close();
-			conn_ = mysql_init(nullptr);
-			if (!conn_)
+			conn_.reset();
+			PluginGuards::UniqueMysql connection(mysql_init(nullptr));
+			if (!connection)
 			{
 				last_error_ = "mysql_init failed";
 				return false;
 			}
 
 			unsigned int timeout = 5;
-			mysql_options(conn_, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
-			mysql_options(conn_, MYSQL_OPT_READ_TIMEOUT, &timeout);
-			mysql_options(conn_, MYSQL_OPT_WRITE_TIMEOUT, &timeout);
-			mysql_options(conn_, MYSQL_SET_CHARSET_NAME, "utf8mb4");
+			mysql_options(connection.get(), MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+			mysql_options(connection.get(), MYSQL_OPT_READ_TIMEOUT, &timeout);
+			mysql_options(connection.get(), MYSQL_OPT_WRITE_TIMEOUT, &timeout);
+			mysql_options(connection.get(), MYSQL_SET_CHARSET_NAME, "utf8mb4");
 
 			// Connector/C 3.4+ requires TLS and verifies the server certificate by default, which fails
 			// against a MariaDB server without TLS ("SSL is required, but the server does not support it").
 			// Ssl=false: never use TLS. Ssl=true: require TLS but accept a self-signed server certificate.
 			my_bool enforce = cfg_.ssl ? 1 : 0;
 			my_bool verify = 0;
-			mysql_optionsv(conn_, MYSQL_OPT_SSL_ENFORCE, &enforce);
-			mysql_optionsv(conn_, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify);
+			mysql_optionsv(connection.get(), MYSQL_OPT_SSL_ENFORCE, &enforce);
+			mysql_optionsv(connection.get(), MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify);
 
-			if (!mysql_real_connect(conn_, cfg_.host.c_str(), cfg_.user.c_str(), cfg_.password.c_str(),
+			if (!mysql_real_connect(connection.get(), cfg_.host.c_str(), cfg_.user.c_str(), cfg_.password.c_str(),
 				cfg_.database.c_str(), cfg_.port, nullptr, 0))
 			{
-				last_error_ = mysql_error(conn_);
-				Close();
+				last_error_ = mysql_error(connection.get());
 				return false;
 			}
 			// All formatted timestamps are UTC, on every (re)connect.
-			const char* tz = "SET time_zone='+00:00'";
-			mysql_real_query(conn_, tz, static_cast<unsigned long>(strlen(tz)));
+			mysql_query(connection.get(), "SET time_zone='+00:00'");
+			conn_ = std::move(connection);
 			return true;
-		}
-
-		void Close()
-		{
-			if (conn_)
-			{
-				mysql_close(conn_);
-				conn_ = nullptr;
-			}
 		}
 
 		std::string Esc(const std::string& in)
@@ -90,7 +81,7 @@ namespace PlayerLogin
 			if (!conn_ && !Connect())
 				return {};
 			std::string out(in.size() * 2 + 1, '\0');
-			const unsigned long n = mysql_real_escape_string(conn_, out.data(), in.c_str(),
+			const unsigned long n = mysql_real_escape_string(conn_.get(), out.data(), in.c_str(),
 				static_cast<unsigned long>(in.size()));
 			out.resize(n);
 			return out;
@@ -102,9 +93,8 @@ namespace PlayerLogin
 			if (!Run(sql))
 				return -1;
 			// Drain any unexpected result set.
-			if (MYSQL_RES* res = mysql_store_result(conn_))
-				mysql_free_result(res);
-			return static_cast<long long>(mysql_affected_rows(conn_));
+			const PluginGuards::UniqueMysqlResult result(mysql_store_result(conn_.get()));
+			return static_cast<long long>(mysql_affected_rows(conn_.get()));
 		}
 
 		// Statement with a result set. Returns nullopt on error.
@@ -113,20 +103,20 @@ namespace PlayerLogin
 			if (!Run(sql))
 				return std::nullopt;
 
-			MYSQL_RES* res = mysql_store_result(conn_);
+			const PluginGuards::UniqueMysqlResult res(mysql_store_result(conn_.get()));
 			std::vector<DbRow> rows;
 			if (!res)
 			{
-				if (mysql_field_count(conn_) == 0)
+				if (mysql_field_count(conn_.get()) == 0)
 					return rows;
-				last_error_ = mysql_error(conn_);
+				last_error_ = mysql_error(conn_.get());
 				return std::nullopt;
 			}
 
-			const unsigned int cols = mysql_num_fields(res);
-			while (MYSQL_ROW r = mysql_fetch_row(res))
+			const unsigned int cols = mysql_num_fields(res.get());
+			while (MYSQL_ROW r = mysql_fetch_row(res.get()))
 			{
-				unsigned long* lens = mysql_fetch_lengths(res);
+				unsigned long* lens = mysql_fetch_lengths(res.get());
 				DbRow row;
 				row.reserve(cols);
 				for (unsigned int i = 0; i < cols; ++i)
@@ -138,7 +128,6 @@ namespace PlayerLogin
 				}
 				rows.push_back(std::move(row));
 			}
-			mysql_free_result(res);
 			return rows;
 		}
 
@@ -151,15 +140,15 @@ namespace PlayerLogin
 				if (!conn_ && !Connect())
 					return false;
 
-				if (mysql_real_query(conn_, sql.c_str(), static_cast<unsigned long>(sql.size())) == 0)
+				if (mysql_real_query(conn_.get(), sql.c_str(), static_cast<unsigned long>(sql.size())) == 0)
 					return true;
 
-				const unsigned int err = mysql_errno(conn_);
-				last_error_ = mysql_error(conn_);
+				const unsigned int err = mysql_errno(conn_.get());
+				last_error_ = mysql_error(conn_.get());
 				// 2006 = server gone away, 2013 = lost connection, 4031 = idle timeout disconnect
 				if (err == 2006 || err == 2013 || err == 4031)
 				{
-					Close();
+					conn_.reset();
 					continue;
 				}
 				return false;
@@ -168,7 +157,7 @@ namespace PlayerLogin
 		}
 
 		DbConfig cfg_;
-		MYSQL* conn_ = nullptr;
+		PluginGuards::UniqueMysql conn_;
 		std::string last_error_;
 	};
 
@@ -179,75 +168,47 @@ namespace PlayerLogin
 	public:
 		using Job = std::function<void(Db&)>;
 
-		explicit DbWorker(DbConfig cfg) : db_(std::move(cfg)) {}
-		~DbWorker() { Stop(); }
-
-		void Start()
+		explicit DbWorker(DbConfig cfg)
+			: thread_(PluginGuards::StartThread("PlayerLogin database worker",
+				[this, cfg = std::move(cfg)](std::stop_token stop) mutable
+				{
+					Loop(stop, std::move(cfg));
+				}))
 		{
-			stop_ = false;
-			thread_ = std::thread([this] { Loop(); });
-		}
-
-		void Stop()
-		{
-			{
-				std::lock_guard lock(mutex_);
-				if (stop_)
-					return;
-				stop_ = true;
-			}
-			cv_.notify_all();
-			if (thread_.joinable())
-				thread_.join();
-			db_.Close();
 		}
 
 		void Post(Job job)
 		{
 			{
 				std::lock_guard lock(mutex_);
-				if (stop_)
-					return;
 				jobs_.push_back(std::move(job));
 			}
 			cv_.notify_one();
 		}
 
 	private:
-		void Loop()
+		void Loop(std::stop_token stop, DbConfig cfg)
 		{
-			// mysql_thread_init/end are required for Connector/C use on a non-main thread.
-			mysql_thread_init();
+			const PluginGuards::MysqlThreadScope mysql_thread;
+			Db db(std::move(cfg));
 			for (;;)
 			{
 				Job job;
 				{
 					std::unique_lock lock(mutex_);
-					cv_.wait(lock, [this] { return stop_ || !jobs_.empty(); });
-					if (jobs_.empty())
-						break; // stop requested and queue drained
+					if (!cv_.wait(lock, stop, [this] { return !jobs_.empty(); }))
+						return; // Stop requested and queue drained.
 					job = std::move(jobs_.front());
 					jobs_.pop_front();
 				}
-				try
-				{
-					job(db_);
-				}
-				catch (...)
-				{
-					// A failing job must never take the worker down.
-				}
+				PluginGuards::Guarded("PlayerLogin database job", [&] { job(db); }, [] {});
 			}
-			db_.Close();
-			mysql_thread_end();
 		}
 
-		Db db_;
-		std::thread thread_;
 		std::mutex mutex_;
-		std::condition_variable cv_;
+		std::condition_variable_any cv_;
 		std::deque<Job> jobs_;
-		bool stop_ = true;
+		std::jthread thread_; // Joined before destroying the queue and its synchronization objects.
 	};
 
 	// Results going back to the game thread. Drained by a game-thread timer.
@@ -268,10 +229,7 @@ namespace PlayerLogin
 				local.swap(items_);
 			}
 			for (auto& fn : local)
-			{
-				try { fn(); }
-				catch (...) {}
-			}
+				PluginGuards::Guarded("PlayerLogin database reply", fn, [] {});
 		}
 
 		void Clear()

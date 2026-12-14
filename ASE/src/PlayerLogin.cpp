@@ -26,6 +26,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <ctime>
 #include <atomic>
@@ -121,9 +122,9 @@ namespace
 	std::atomic<bool> g_alive{ false };
 	bool g_this_excluded = false;     // game thread
 
+	GameQueue g_game_queue;
 	std::unique_ptr<DbWorker> g_worker;
 	std::unique_ptr<Db> g_cmd_db;     // game-thread connection for admin/RCON commands
-	GameQueue g_game_queue;
 	Discord g_discord;
 	std::unordered_map<std::string, PlayerEntry> g_players; // keyed by SteamID64 (decimal string)
 	bool g_world_ready = false;                              // game thread
@@ -1444,6 +1445,19 @@ namespace
 {
 	const wchar_t* kReloadCommand = L"playerlogin.reload";
 
+	struct RuntimeRegistrations
+	{
+		std::array<PluginGuards::HookGuard, 4> hooks;
+		std::vector<PluginGuards::Registration> commands;
+		PluginGuards::Registration timer;
+	};
+
+	using ReloadRegistrations = std::array<PluginGuards::Registration, 2>;
+	std::unique_ptr<ReloadRegistrations> g_reload_commands;
+	std::unique_ptr<RuntimeRegistrations> g_runtime;
+
+	void StopPlugin();
+
 	void ApplyDiscordUrls()
 	{
 		g_discord.SetUrl(Channel::Logins, g_cfg.discord.logins);
@@ -1452,53 +1466,53 @@ namespace
 		g_discord.SetUrl(Channel::Moderation, g_cfg.discord.moderation);
 	}
 
-	// Everything that needs a valid config: database worker, hooks, commands and the tick.
+	// Build the registrations locally so any failed step releases what was already installed.
 	bool StartPlugin()
 	{
 		if (g_alive)
 			return true;
-		ApplyDiscordUrls();
 
-		g_worker = std::make_unique<DbWorker>(g_cfg.db);
-		g_worker->Start();
-		auto& hooks = ArkApi::GetHooks();
-		const bool login_installed = hooks.SetHook(kHookLogin, &Hook_AShooterGameMode_HandleNewPlayer_Implementation, &AShooterGameMode_HandleNewPlayer_Implementation_original);
-		const bool logout_installed = login_installed && hooks.SetHook(kHookLogout, &Hook_AShooterGameMode_Logout, &AShooterGameMode_Logout_original);
-		const bool create_installed = logout_installed && hooks.SetHook(kHookCreate, &Hook_AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation, &AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation_original);
-		const bool upload_installed = create_installed && hooks.SetHook(kHookUpload, &Hook_AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation, &AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation_original);
-		if (!upload_installed)
+		return PluginGuards::Guarded("PlayerLogin startup", []
 		{
-			if (create_installed)
-				hooks.DisableHook(kHookCreate, &Hook_AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation);
-			if (logout_installed)
-				hooks.DisableHook(kHookLogout, &Hook_AShooterGameMode_Logout);
-			if (login_installed)
-				hooks.DisableHook(kHookLogin, &Hook_AShooterGameMode_HandleNewPlayer_Implementation);
-			g_worker->Stop();
-			g_worker.reset();
-			return false;
-		}
-		g_alive = true;
-		g_worker->Post([](Db& db)
-		{
-			for (const char* sql : kSchema)
+			ApplyDiscordUrls();
+			auto worker = std::make_unique<DbWorker>(g_cfg.db);
+			auto runtime = std::make_unique<RuntimeRegistrations>();
+			runtime->hooks = {
+				PluginGuards::HookGuard(kHookLogin, &Hook_AShooterGameMode_HandleNewPlayer_Implementation,
+					&AShooterGameMode_HandleNewPlayer_Implementation_original),
+				PluginGuards::HookGuard(kHookLogout, &Hook_AShooterGameMode_Logout, &AShooterGameMode_Logout_original),
+				PluginGuards::HookGuard(kHookCreate, &Hook_AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation,
+					&AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation_original),
+				PluginGuards::HookGuard(kHookUpload, &Hook_AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation,
+					&AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation_original)
+			};
+
+			for (const wchar_t* command : kCommands)
 			{
-				if (db.Exec(sql) < 0)
-					Log::GetLog()->error("PlayerLogin: schema setup failed: {}", db.LastError());
+				runtime->commands.push_back(PluginGuards::RconCommand(command, &OnRcon));
+				runtime->commands.push_back(PluginGuards::ConsoleCommand(command, &OnConsole));
 			}
-		});
+			runtime->timer = PluginGuards::TimerCallback(L"PlayerLogin_Tick", &Tick);
 
-		auto& commands = ArkApi::GetCommands();
-		for (const wchar_t* c : kCommands)
+			worker->Post([](Db& db)
+			{
+				for (const char* sql : kSchema)
+				{
+					if (db.Exec(sql) < 0)
+						Log::GetLog()->error("PlayerLogin: schema setup failed: {}", db.LastError());
+				}
+			});
+			g_worker = std::move(worker);
+			g_runtime = std::move(runtime);
+			g_world_ready = false;
+			g_tick = 0;
+			g_alive = true;
+			return true;
+		}, []
 		{
-			commands.AddRconCommand(c, &OnRcon);
-			commands.AddConsoleCommand(c, &OnConsole);
-		}
-
-		g_world_ready = false;
-		g_tick = 0;
-		commands.AddOnTimerCallback(L"PlayerLogin_Tick", &Tick);
-		return true;
+			StopPlugin();
+			return false;
+		});
 	}
 
 	bool SameDb(const DbConfig& a, const DbConfig& b)
@@ -1535,7 +1549,7 @@ namespace
 		{
 			g_cfg = std::move(next);
 			if (!StartPlugin())
-				return { false, "PlayerLogin: required hooks unavailable, plugin did not start" };
+				return { false, "PlayerLogin: plugin failed to start, see the server log" };
 			Log::GetLog()->info("PlayerLogin: config loaded, plugin started");
 			return { true, "PlayerLogin: config loaded, plugin started" };
 		}
@@ -1596,61 +1610,52 @@ namespace
 
 extern "C" __declspec(dllexport) void Plugin_Init()
 {
+	if (g_reload_commands)
+		return;
 	Log::Get().Init(PROJECT_NAME);
 
-	// Registered first and kept even if config.json is broken, so it can be fixed without a restart.
-	auto& commands = ArkApi::GetCommands();
-	commands.AddRconCommand(kReloadCommand, &OnReloadRcon);
-	commands.AddConsoleCommand(kReloadCommand, &OnReloadConsole);
-
-	try
+	PluginGuards::Guarded("PlayerLogin initialization", []
 	{
-		g_cfg = ReadConfig();
-	}
-	catch (const std::exception& e)
-	{
-		Log::GetLog()->critical("PlayerLogin: config error, plugin not started: {}", e.what());
-		Log::GetLog()->critical("PlayerLogin: fix config.json and run playerlogin.reload");
-		return;
-	}
+		// Keep the reload commands available so an admin can fix a bad startup config.
+		g_reload_commands = std::make_unique<ReloadRegistrations>(ReloadRegistrations{
+			PluginGuards::RconCommand(kReloadCommand, &OnReloadRcon),
+			PluginGuards::ConsoleCommand(kReloadCommand, &OnReloadConsole)
+		});
 
-	if (!StartPlugin())
-		Log::GetLog()->error("PlayerLogin: required hooks unavailable, plugin did not start");
+		try
+		{
+			g_cfg = ReadConfig();
+		}
+		catch (const std::exception& e)
+		{
+			Log::GetLog()->critical("PlayerLogin: config error, plugin not started: {}", e.what());
+			Log::GetLog()->critical("PlayerLogin: fix config.json and run playerlogin.reload");
+			return;
+		}
+		StartPlugin();
+	}, [] {});
+}
+
+namespace
+{
+	void StopPlugin()
+	{
+		g_alive = false;
+		g_runtime.reset();
+		g_delayed.clear();
+
+		// Drain queued writes before closing the database and clearing game-thread work.
+		g_worker.reset();
+		g_cmd_db.reset();
+		g_game_queue.Clear();
+		g_discord.Clear();
+		g_players.clear();
+		g_server_key.clear();
+	}
 }
 
 extern "C" __declspec(dllexport) void Plugin_Unload()
 {
-	auto& commands = ArkApi::GetCommands();
-	commands.RemoveRconCommand(kReloadCommand);
-	commands.RemoveConsoleCommand(kReloadCommand);
-
-	if (!g_alive)
-		return; // never started (config error): nothing else was hooked or registered
-	g_alive = false;
-
-	auto& hooks = ArkApi::GetHooks();
-	hooks.DisableHook(kHookLogin, &Hook_AShooterGameMode_HandleNewPlayer_Implementation);
-	hooks.DisableHook(kHookLogout, &Hook_AShooterGameMode_Logout);
-	hooks.DisableHook(kHookCreate, &Hook_AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation);
-	hooks.DisableHook(kHookUpload, &Hook_AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation);
-
-	for (const wchar_t* c : kCommands)
-	{
-		commands.RemoveRconCommand(c);
-		commands.RemoveConsoleCommand(c);
-	}
-
-	commands.RemoveOnTimerCallback(L"PlayerLogin_Tick");
-	g_delayed.clear();
-
-	// Flushes queued writes (logout timestamps etc.) before returning.
-	if (g_worker)
-	{
-		g_worker->Stop();
-		g_worker.reset();
-	}
-	g_cmd_db.reset();
-	g_game_queue.Clear();
-	g_discord.Clear();
-	g_players.clear();
+	g_reload_commands.reset();
+	StopPlugin();
 }

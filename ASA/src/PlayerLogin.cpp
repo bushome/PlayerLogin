@@ -21,6 +21,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <ctime>
 #include <atomic>
@@ -123,9 +124,9 @@ namespace
 	}
 	bool g_this_excluded = false;     // game thread
 
+	GameQueue g_game_queue;
 	std::unique_ptr<DbWorker> g_worker;
 	std::unique_ptr<Db> g_cmd_db;     // game-thread connection for login and admin/RCON
-	GameQueue g_game_queue;
 	Discord g_discord;
 	std::unordered_map<std::string, PlayerEntry> g_players; // keyed by lower-case EOS ID
 
@@ -1434,11 +1435,22 @@ namespace
 namespace
 {
 	const wchar_t* kReloadCommand = L"playerlogin.reload";
-	bool g_initialized = false;
-	bool g_login_hook = false;
-	bool g_logout_hook = false;
-	bool g_create_hook = false;
-	bool g_upload_hook = false;
+
+	struct RuntimeRegistrations
+	{
+		std::array<PluginGuards::HookGuard, 4> hooks;
+		std::vector<PluginGuards::Registration> commands;
+
+		~RuntimeRegistrations()
+		{
+			// All scheduled work belongs to this module, including one-shot login notifications.
+			PluginGuards::Guarded("PlayerLogin timer cleanup", [] { API::Timer::Get().UnloadAllTimers(); }, [] {});
+		}
+	};
+
+	using ReloadRegistrations = std::array<PluginGuards::Registration, 2>;
+	std::unique_ptr<ReloadRegistrations> g_reload_commands;
+	std::unique_ptr<RuntimeRegistrations> g_runtime;
 
 	void StopPlugin();
 
@@ -1450,55 +1462,52 @@ namespace
 		g_discord.SetUrl(Channel::Moderation, g_cfg.discord.moderation);
 	}
 
-	// Everything that needs a valid config: database worker, hooks, commands and timers.
-	void InstallPlugin()
-	{
-		ApplyDiscordUrls();
-
-		g_worker = std::make_unique<DbWorker>(g_cfg.db);
-		g_worker->Start();
-		g_worker->Post([](Db& db)
-		{
-			for (const char* sql : kSchema)
-			{
-				if (db.Exec(sql) < 0)
-					Log::GetLog()->error("PlayerLogin: schema setup failed: {}", db.LastError());
-			}
-		});
-
-		auto& hooks = AsaApi::GetHooks();
-		g_login_hook = hooks.SetHook(kHookLogin, &Hook_AShooterGameMode_HandleNewPlayer_Implementation, &AShooterGameMode_HandleNewPlayer_Implementation_original);
-		g_logout_hook = hooks.SetHook(kHookLogout, &Hook_AShooterGameMode_Logout, &AShooterGameMode_Logout_original);
-		g_create_hook = hooks.SetHook(kHookCreate, &Hook_AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation, &AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation_original);
-		g_upload_hook = hooks.SetHook(kHookUpload, &Hook_AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation, &AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation_original);
-		if (!g_login_hook || !g_logout_hook || !g_create_hook || !g_upload_hook)
-			throw std::runtime_error("could not install the complete login, logout, creation and upload hook set");
-
-		auto& commands = AsaApi::GetCommands();
-		for (const wchar_t* c : kCommands)
-		{
-			commands.AddRconCommand(c, &OnRcon);
-			commands.AddConsoleCommand(c, &OnConsole);
-		}
-
-		g_game_thread.store(GetCurrentThreadId());
-		g_alive = true;
-		WaitForWorld();
-	}
-
+	// Build the registrations locally so any failed step releases what was already installed.
 	bool StartPlugin()
 	{
-		try
-		{
-			InstallPlugin();
+		if (g_alive)
 			return true;
-		}
-		catch (const std::exception& error)
+
+		return PluginGuards::Guarded("PlayerLogin startup", []
+		{
+			ApplyDiscordUrls();
+			auto worker = std::make_unique<DbWorker>(g_cfg.db);
+			auto runtime = std::make_unique<RuntimeRegistrations>();
+			runtime->hooks = {
+				PluginGuards::HookGuard(kHookLogin, &Hook_AShooterGameMode_HandleNewPlayer_Implementation,
+					&AShooterGameMode_HandleNewPlayer_Implementation_original),
+				PluginGuards::HookGuard(kHookLogout, &Hook_AShooterGameMode_Logout, &AShooterGameMode_Logout_original),
+				PluginGuards::HookGuard(kHookCreate, &Hook_AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation,
+					&AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation_original),
+				PluginGuards::HookGuard(kHookUpload, &Hook_AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation,
+					&AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation_original)
+			};
+
+			for (const wchar_t* command : kCommands)
+			{
+				runtime->commands.push_back(PluginGuards::RconCommand(command, &OnRcon));
+				runtime->commands.push_back(PluginGuards::ConsoleCommand(command, &OnConsole));
+			}
+
+			worker->Post([](Db& db)
+			{
+				for (const char* sql : kSchema)
+				{
+					if (db.Exec(sql) < 0)
+						Log::GetLog()->error("PlayerLogin: schema setup failed: {}", db.LastError());
+				}
+			});
+			g_worker = std::move(worker);
+			g_runtime = std::move(runtime);
+			g_game_thread.store(GetCurrentThreadId());
+			g_alive = true;
+			WaitForWorld();
+			return true;
+		}, []
 		{
 			StopPlugin();
-			Log::GetLog()->error("PlayerLogin startup failed: {}", error.what());
 			return false;
-		}
+		});
 	}
 
 	bool SameDb(const DbConfig& a, const DbConfig& b)
@@ -1596,28 +1605,30 @@ namespace
 
 extern "C" __declspec(dllexport) void Plugin_Init()
 {
-	if (g_initialized)
+	if (g_reload_commands)
 		return;
 	Log::Get().Init(PROJECT_NAME);
 
-	// Registered first and kept even if config.json is broken, so it can be fixed without a restart.
-	auto& commands = AsaApi::GetCommands();
-	commands.AddRconCommand(kReloadCommand, &OnReloadRcon);
-	commands.AddConsoleCommand(kReloadCommand, &OnReloadConsole);
-	g_initialized = true;
-
-	try
+	PluginGuards::Guarded("PlayerLogin initialization", []
 	{
-		g_cfg = ReadConfig();
-	}
-	catch (const std::exception& e)
-	{
-		Log::GetLog()->critical("PlayerLogin: config error, plugin not started: {}", e.what());
-		Log::GetLog()->critical("PlayerLogin: fix config.json and run playerlogin.reload");
-		return;
-	}
+		// Keep the reload commands available so an admin can fix a bad startup config.
+		g_reload_commands = std::make_unique<ReloadRegistrations>(ReloadRegistrations{
+			PluginGuards::RconCommand(kReloadCommand, &OnReloadRcon),
+			PluginGuards::ConsoleCommand(kReloadCommand, &OnReloadConsole)
+		});
 
-	StartPlugin();
+		try
+		{
+			g_cfg = ReadConfig();
+		}
+		catch (const std::exception& e)
+		{
+			Log::GetLog()->critical("PlayerLogin: config error, plugin not started: {}", e.what());
+			Log::GetLog()->critical("PlayerLogin: fix config.json and run playerlogin.reload");
+			return;
+		}
+		StartPlugin();
+	}, [] {});
 }
 
 namespace
@@ -1626,25 +1637,9 @@ namespace
 	{
 		g_alive = false;
 		g_game_thread.store(0);
+		g_runtime.reset();
 
-		auto& hooks = AsaApi::GetHooks();
-		if (std::exchange(g_login_hook, false))
-			hooks.DisableHook(kHookLogin, &Hook_AShooterGameMode_HandleNewPlayer_Implementation);
-		if (std::exchange(g_logout_hook, false))
-			hooks.DisableHook(kHookLogout, &Hook_AShooterGameMode_Logout);
-		if (std::exchange(g_create_hook, false))
-			hooks.DisableHook(kHookCreate, &Hook_AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation);
-		if (std::exchange(g_upload_hook, false))
-			hooks.DisableHook(kHookUpload, &Hook_AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation);
-
-		for (const wchar_t* c : kCommands)
-		{
-			AsaApi::GetCommands().RemoveRconCommand(c);
-			AsaApi::GetCommands().RemoveConsoleCommand(c);
-		}
-
-		API::Timer::Get().UnloadAllTimers();
-		// The database worker drains its queued writes before closing.
+		// Drain queued writes before closing the database and clearing game-thread work.
 		g_worker.reset();
 		g_cmd_db.reset();
 		g_game_queue.Clear();
@@ -1656,10 +1651,6 @@ namespace
 
 extern "C" __declspec(dllexport) void Plugin_Unload()
 {
-	if (!std::exchange(g_initialized, false))
-		return;
-	auto& commands = AsaApi::GetCommands();
-	commands.RemoveRconCommand(kReloadCommand);
-	commands.RemoveConsoleCommand(kReloadCommand);
+	g_reload_commands.reset();
 	StopPlugin();
 }
