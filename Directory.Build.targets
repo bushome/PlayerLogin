@@ -1,0 +1,26 @@
+<Project>
+  <!-- Native DLL version resources are derived from the published plugin manifest. -->
+  <PropertyGroup Condition="'$(MSBuildProjectExtension)' == '.vcxproj' and '$(ConfigurationType)' == 'DynamicLibrary'">
+    <PluginVersionManifest Condition="Exists('$(MSBuildProjectDirectory)\PluginInfo.json')">$(MSBuildProjectDirectory)\PluginInfo.json</PluginVersionManifest>
+    <PluginVersionManifest Condition="'$(PluginVersionManifest)' == '' and Exists('$(MSBuildProjectDirectory)\configs\PluginInfo.json')">$(MSBuildProjectDirectory)\configs\PluginInfo.json</PluginVersionManifest>
+    <PluginVersionManifest Condition="'$(PluginVersionManifest)' == '' and Exists('$(MSBuildProjectDirectory)\..\Configs\PluginInfo.json')">$(MSBuildProjectDirectory)\..\Configs\PluginInfo.json</PluginVersionManifest>
+    <PluginVersionPlatform Condition="$([System.String]::Copy('$(MSBuildProjectDirectory)\').StartsWith('$(MSBuildThisFileDirectory)ASA\'))">ASA</PluginVersionPlatform>
+    <PluginVersionPlatform Condition="$([System.String]::Copy('$(MSBuildProjectDirectory)\').StartsWith('$(MSBuildThisFileDirectory)ASE\'))">ASE</PluginVersionPlatform>
+    <PluginVersionScript>$(MSBuildThisFileDirectory)Build\GeneratePluginVersion.ps1</PluginVersionScript>
+    <PluginVersionResource Condition="'$(PluginVersionManifest)' != ''">$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(IntDir)', '$(TargetName).version.rc'))</PluginVersionResource>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(PluginVersionResource)' != ''">
+    <ResourceCompile Include="$(PluginVersionResource)" />
+  </ItemGroup>
+  <Target Name="GeneratePluginVersionResource"
+          BeforeTargets="BeforeResourceCompile;ResourceCompile"
+          Condition="'$(PluginVersionResource)' != ''">
+    <Error Condition="'$(PluginVersionPlatform)' == ''" Text="Cannot determine the ASA/ASE platform for $(MSBuildProjectName)." />
+    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(PluginVersionScript)&quot; -Manifest &quot;$(PluginVersionManifest)&quot; -Output &quot;$(PluginVersionResource)&quot; -TargetName &quot;$(TargetName)&quot; -Platform &quot;$(PluginVersionPlatform)&quot;" />
+    <ItemGroup>
+      <FileWrites Include="$(PluginVersionResource)" />
+    </ItemGroup>
+  </Target>
+</Project>
+
+

@@ -1,7 +1,7 @@
 {
   "FullName": "PlayerLogin",
   "Description": "Cluster character location tracking: one character per player, duplicate prevention, bans and LastSeen lookups over MariaDB.",
-  "Version": 1.2,
+  "Version": 1.3,
   "MinApiVersion": 2.11,
   "PreventUnloading": true,
   "Dependencies": []
