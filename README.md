@@ -56,6 +56,8 @@ configuration, behavior and build steps are in each folder's README.
 - A failed connection can no longer record a player on a blank server.
 - While the database host does not answer, only the first login waits for it; later ones do not stall the map.
 - An error in a login, creation, upload or logout check is logged and can no longer stop the server.
+- A long ban reason with special characters is no longer refused by the database.
+- `config.json` may contain comments.
 
 ## Development
 

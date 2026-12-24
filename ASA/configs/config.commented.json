@@ -1,8 +1,7 @@
 // PlayerLogin (ASA) - commented configuration.
 //
 // This file holds the same settings and values as config.json, with an explanation on each one.
-// The plugin only reads config.json, and config.json must stay plain JSON with no comments:
-// copy values from here into it rather than copying this file over it.
+// The plugin only reads config.json. Comments are allowed there too, so this file can also be used as config.json.
 //
 // After editing config.json, run playerlogin.reload (RCON, or the in-game console as an admin).
 // Most settings apply at once; Mysql, StartupDelayMinutes and IntervalMinutes need a server

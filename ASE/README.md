@@ -29,9 +29,9 @@ backed by MariaDB. ASE port of the ASA plugin. Same design and database layout; 
 
 ## Configuration
 
-`config.json` sits next to `PlayerLogin.dll`. JSON can't hold comments, so every field is described here, and
-`config.commented.json` (in `configs/`, and copied into `out/PlayerLogin/` by the build) is the same file with an explanation
-on every setting. It is reference only: the plugin reads `config.json`, which must stay plain JSON with no comments.
+`config.json` sits next to `PlayerLogin.dll`. Every field is described here, and `config.commented.json` (in `configs/`, and copied
+into `out/PlayerLogin/` by the build) is the same file with an explanation on every setting. The plugin only reads
+`config.json`, which may contain `//` and `/* */` comments, so you can also start from the commented file.
 Missing fields fall back to the defaults shown.
 
 After editing `config.json`, run `playerlogin.reload` (RCON, or the in-game console as an admin):

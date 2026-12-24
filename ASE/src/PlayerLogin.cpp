@@ -358,7 +358,7 @@ namespace
 	// -----------------------------------------------------------------------------------------
 
 	// Reads config.json into a new Config. Throws on a missing file or invalid JSON, so a failed
-	// reload leaves the active settings untouched. config.json is plain JSON: no comments.
+	// reload leaves the active settings untouched. config.json may contain // and /* */ comments.
 	Config ReadConfig()
 	{
 		Config cfg;
@@ -367,8 +367,7 @@ namespace
 		if (!file.is_open())
 			throw std::runtime_error("Can't open " + path.string());
 
-		nlohmann::json j;
-		file >> j;
+		const nlohmann::json j = nlohmann::json::parse(file, nullptr, true, true);
 
 		const auto& m = j.at("Mysql");
 		cfg.db.host = m.value("Host", "127.0.0.1");
@@ -1328,7 +1327,13 @@ namespace
 		for (size_t i = 3; i < a.size(); ++i)
 			reason += (i > 3 ? " " : "") + a[i];
 		if (reason.size() > 255)
-			reason.resize(255);
+		{
+			// Never cut inside a multi-byte character: the database refuses the half that is left.
+			size_t end = 255;
+			while (end > 0 && (static_cast<unsigned char>(reason[end]) & 0xC0) == 0x80)
+				--end;
+			reason.resize(end);
+		}
 
 		Db& db = CmdDb();
 		const std::string expires = hours == 0 ? "0" : "UNIX_TIMESTAMP() + " + std::to_string(hours * 3600);
