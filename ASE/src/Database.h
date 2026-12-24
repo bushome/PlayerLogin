@@ -100,6 +100,9 @@ namespace PlayerLogin
 			return out;
 		}
 
+		// After a failed statement: false = no connection, so trying again can help. True = the server refused it.
+		bool Connected() const { return conn_ != nullptr; }
+
 		// Statement without a result set. Returns affected rows, or -1 on error.
 		long long Exec(const std::string& sql)
 		{

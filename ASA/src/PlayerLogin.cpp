@@ -489,6 +489,37 @@ namespace
 		});
 	}
 
+	std::atomic<bool> g_tables_done{ false };
+	std::atomic<bool> g_tables_busy{ false };
+	std::atomic<bool> g_tables_waiting{ false }; // the database couldn't be reached, already logged
+
+	// At start, then every 5 s until the database has been reached once.
+	void CreateTables(DbWorker& worker)
+	{
+		if (g_tables_done || g_tables_busy.exchange(true))
+			return;
+		worker.Post([](Db& db)
+		{
+			for (const char* sql : kSchema)
+			{
+				if (db.Exec(sql) >= 0)
+					continue;
+				if (!db.Connected())
+				{
+					if (!g_tables_waiting.exchange(true))
+						Log::GetLog()->error("PlayerLogin: the database can't be reached, trying again: {}", db.LastError());
+					g_tables_busy = false;
+					return;
+				}
+				Log::GetLog()->error("PlayerLogin: schema setup failed: {}", db.LastError());
+			}
+			if (g_tables_waiting.exchange(false))
+				Log::GetLog()->info("PlayerLogin: database reachable, tables are ready");
+			g_tables_done = true;
+			g_tables_busy = false;
+		});
+	}
+
 	// Every 5 s: write claims that failed. Only over the record they were made from: if another server has recorded
 	// the player since, that is newer and stays.
 	void RetryClaims()
@@ -860,6 +891,8 @@ namespace
 	// and retry record loads that failed.
 	void Reconcile()
 	{
+		if (g_worker)
+			CreateTables(*g_worker);
 		RetryClaims();
 		ForEachOnlinePlayer([](AShooterPlayerController* pc)
 		{
@@ -1612,14 +1645,10 @@ namespace
 				runtime->commands.push_back(PluginGuards::ConsoleCommand(command, &OnConsole));
 			}
 
-			worker->Post([](Db& db)
-			{
-				for (const char* sql : kSchema)
-				{
-					if (db.Exec(sql) < 0)
-						Log::GetLog()->error("PlayerLogin: schema setup failed: {}", db.LastError());
-				}
-			});
+			g_tables_done = false;
+			g_tables_busy = false;
+			g_tables_waiting = false;
+			CreateTables(*worker);
 			g_worker = std::move(worker);
 			g_runtime = std::move(runtime);
 			g_game_thread.store(GetCurrentThreadId());
