@@ -319,9 +319,9 @@ namespace
 	// Show the reason, then disconnect a few seconds later (see PlayerEntry::kick_msg).
 	void ScheduleKick(const std::string& eos, AShooterPlayerController* pc, const std::string& reason);
 
-	std::string BanMessage(long long expires, const std::string& expires_text, const std::string& reason)
+	std::string BanMessage(const Messages& msg, long long expires, const std::string& expires_text, const std::string& reason)
 	{
-		const std::string base = expires == 0 ? g_cfg.msg.banned_permanent : g_cfg.msg.banned_timed;
+		const std::string base = expires == 0 ? msg.banned_permanent : msg.banned_timed;
 		return Replace(Replace(base, "{reason}", reason), "{expires}", expires_text);
 	}
 
@@ -622,7 +622,7 @@ namespace
 			g_discord.Post(Channel::Moderation, PlayerEvent("Banned player kicked on login", pc, eos,
 				{ "[Ban] " + (r.ban_expires == 0 ? std::string("permanent") : "until " + r.ban_expires_text + " UTC"),
 				  "[Reason] " + r.ban_reason }));
-			ScheduleKick(eos, pc, BanMessage(r.ban_expires, r.ban_expires_text, r.ban_reason));
+			ScheduleKick(eos, pc, BanMessage(g_cfg.msg, r.ban_expires, r.ban_expires_text, r.ban_reason));
 			return before_spawn ? Gate::Block : Gate::Spawn;
 		}
 
@@ -922,7 +922,8 @@ namespace
 	{
 		if (!g_worker)
 			return;
-		g_worker->Post([](Db& db)
+		// The texts are copied: playerlogin.reload may replace them while this runs on the worker.
+		g_worker->Post([msg = g_cfg.msg](Db& db)
 		{
 			auto excl = db.Query("SELECT 1 FROM exclusions WHERE server_key='" + db.Esc(g_server_key) + "'");
 			auto bans = db.Query("SELECT eos_id, expires, reason, DATE_FORMAT(FROM_UNIXTIME(expires), '%Y-%m-%d %H:%i')"
@@ -933,7 +934,7 @@ namespace
 			const bool excluded = !excl->empty();
 			std::unordered_map<std::string, std::string> active;
 			for (const DbRow& b : *bans)
-				active[Lower(b[0].value_or(""))] = BanMessage(ToI64(b[1]), b[3].value_or(""), b[2].value_or(""));
+				active[Lower(b[0].value_or(""))] = BanMessage(msg, ToI64(b[1]), b[3].value_or(""), b[2].value_or(""));
 
 			g_game_queue.Post([excluded, active]
 			{
@@ -1306,7 +1307,7 @@ namespace
 				if (r && !r->empty())
 					expires_text = (*r)[0][0].value_or("");
 			}
-			ScheduleKick(eos, pc, BanMessage(hours == 0 ? 0 : 1, expires_text, reason));
+			ScheduleKick(eos, pc, BanMessage(g_cfg.msg, hours == 0 ? 0 : 1, expires_text, reason));
 		}
 
 		Log::GetLog()->info("{} banned {} ({}): {}", by, eos, hours == 0 ? "permanent" : std::to_string(hours) + "h", reason);
