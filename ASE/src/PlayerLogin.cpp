@@ -96,6 +96,7 @@ namespace
 	struct PlayerEntry
 	{
 		bool loaded = false;           // record query has come back
+		bool loading = false;          // record query is queued: one at a time, however long the database is away
 		bool kicked = false;           // ban or duplicate kick issued; never claim
 		// Pending kick: the reason is shown in-game first, then the player is disconnected.
 		// The kick alone gives the player no readable reason, so it is always shown first.
@@ -113,6 +114,7 @@ namespace
 		std::string row_server;
 		unsigned long long row_player_id = 0;
 		bool row_in_transit = false;
+		long long checked_at = 0;              // database time when the record was read
 		std::chrono::steady_clock::time_point joined_at = std::chrono::steady_clock::now();
 	};
 
@@ -127,6 +129,18 @@ namespace
 	std::unique_ptr<Db> g_cmd_db;     // game-thread connection for admin/RCON commands
 	Discord g_discord;
 	std::unordered_map<std::string, PlayerEntry> g_players; // keyed by SteamID64 (decimal string)
+
+	// "This character now lives here", not written yet because the database failed. Kept until it is written, also
+	// after the player leaves: otherwise the record names the old server, this one refuses them as a duplicate, and
+	// the old one lets them create a second character.
+	struct LostClaim
+	{
+		unsigned long long player_id = 0;
+		std::string from;          // server the record named before, empty if there was none
+		long long checked_at = 0;  // database time when that was read
+		bool writing = false;
+	};
+	std::unordered_map<std::string, LostClaim> g_lost_claims; // game thread
 	bool g_world_ready = false;                              // game thread
 	long long g_tick = 0;
 	std::chrono::steady_clock::time_point g_verify_next = std::chrono::steady_clock::time_point::max();
@@ -440,22 +454,65 @@ namespace
 			" player_id=COALESCE(VALUES(player_id), player_id), in_transit=0, last_seen=UNIX_TIMESTAMP()";
 	}
 
-	void PostClaim(const std::string& sid, unsigned long long player_id, const char* why)
+	void PostClaim(const std::string& sid, LostClaim claim, const char* why)
 	{
 		if (!g_worker)
 			return;
-		g_worker->Post([sid, player_id, why](Db& db)
+		g_lost_claims.erase(sid); // this one is newer
+		g_worker->Post([sid, claim, why](Db& db)
 		{
-			if (db.Exec(ClaimSql(db, sid, player_id)) < 0)
-				Log::GetLog()->error("Claim failed for {}: {}", sid, db.LastError());
-			else
+			if (db.Exec(ClaimSql(db, sid, claim.player_id)) >= 0)
+			{
 				Log::GetLog()->info("{} recorded on {} ({})", sid, g_server_key, why);
+				return;
+			}
+			Log::GetLog()->error("Claim failed for {}, trying again: {}", sid, db.LastError());
+			g_game_queue.Post([sid, claim] { g_lost_claims[sid] = claim; });
 		});
+	}
+
+	// Every 5 s: write claims that failed. Only over the record they were made from: if another server has recorded
+	// the player since, that is newer and stays.
+	void RetryClaims()
+	{
+		if (!g_worker)
+			return;
+		for (auto& [sid, claim] : g_lost_claims)
+		{
+			if (claim.writing)
+				continue;
+			claim.writing = true;
+			g_worker->Post([sid, claim](Db& db)
+			{
+				const std::string player = db.Esc(sid), here = db.Esc(g_server_key), from = db.Esc(claim.from);
+				const std::string pid = claim.player_id ? std::to_string(claim.player_id) : "NULL";
+				// The old server may still have been writing the logout when the record was read, hence the 10 s.
+				const bool ok = db.Exec("UPDATE characters SET server_key='" + here + "', player_id=COALESCE(" + pid
+					+ ", player_id), in_transit=0, last_seen=UNIX_TIMESTAMP() WHERE steam_id='" + player + "' AND (server_key='" + here
+					+ "' OR (server_key='" + from + "' AND last_seen<=" + std::to_string(claim.checked_at + 10) + "))") >= 0
+					&& db.Exec("INSERT IGNORE INTO characters (steam_id, server_key, player_id, in_transit, last_seen, created_at) VALUES ('"
+						+ player + "','" + here + "'," + pid + ",0,UNIX_TIMESTAMP(),UNIX_TIMESTAMP())") >= 0;
+				g_game_queue.Post([sid, ok]
+				{
+					const auto lost = g_lost_claims.find(sid);
+					if (lost == g_lost_claims.end())
+						return;
+					lost->second.writing = false;
+					if (!ok)
+						return;
+					g_lost_claims.erase(lost);
+					if (const auto it = g_players.find(sid); it != g_players.end())
+						it->second.written_name.clear(); // the name goes on the row that exists now
+					Log::GetLog()->info("Claim for {} written after the database came back", sid);
+				});
+			});
+		}
 	}
 
 	// Record (or re-record) a player here and update the cache.
 	void Claim(PlayerEntry& entry, const std::string& sid, unsigned long long player_id, const char* why)
 	{
+		LostClaim claim{ player_id, entry.has_row ? entry.row_server : std::string(), entry.checked_at };
 		entry.has_row = true;
 		entry.row_server = g_server_key;
 		entry.row_in_transit = false;
@@ -463,7 +520,7 @@ namespace
 			entry.row_player_id = player_id;
 		entry.written_name.clear();
 		entry.written_tribe.clear();
-		PostClaim(sid, player_id, why);
+		PostClaim(sid, std::move(claim), why);
 	}
 
 	// -----------------------------------------------------------------------------------------
@@ -549,7 +606,7 @@ namespace
 	// before_spawn = true: called from the login hook before the character is spawned, so bans and
 	// duplicates never enter the world. false: record arrived after spawn (DB was slow/down at login,
 	// or plugin reload) and the in-world path is used instead.
-	Gate ApplyRecord(const std::string& sid, AShooterPlayerController* pc, PlayerEntry& entry, const LoginResult& r, bool before_spawn)
+	Gate ApplyRecord(const std::string& sid, AShooterPlayerController* pc, PlayerEntry& entry, LoginResult r, bool before_spawn)
 	{
 		const auto pid = [&]
 		{
@@ -558,6 +615,19 @@ namespace
 		};
 
 		g_this_excluded = r.excluded;
+
+		// Their arrival here is still waiting to be written: go by that, not by the old record.
+		if (const auto lost = g_lost_claims.find(sid); lost != g_lost_claims.end())
+		{
+			if (!r.has_row || r.server == g_server_key || (r.server == lost->second.from && r.last_seen <= lost->second.checked_at + 10))
+			{
+				r.has_row = true;
+				r.server = g_server_key;
+				r.in_transit = false;
+			}
+			else
+				g_lost_claims.erase(lost); // recorded somewhere else since
+		}
 
 		entry.loaded = true;
 
@@ -576,6 +646,7 @@ namespace
 		entry.row_server = r.server;
 		entry.row_player_id = r.player_id;
 		entry.row_in_transit = r.in_transit;
+		entry.checked_at = r.now;
 
 		if (r.excluded)
 			return Gate::Spawn; // exempt server: no recording, no map lock
@@ -629,6 +700,7 @@ namespace
 		if (it == g_players.end())
 			return; // already logged out
 		AShooterPlayerController* pc = FindById(sid);
+		it->second.loading = false;
 		if (!pc)
 			return;
 		if (!r.ok)
@@ -678,7 +750,8 @@ namespace
 
 	void QueueRecordLoad(const std::string& sid)
 	{
-		if (!g_worker)
+		const auto it = g_players.find(sid);
+		if (!g_worker || it == g_players.end() || std::exchange(it->second.loading, true))
 			return;
 		g_worker->Post([sid](Db& db)
 		{
@@ -691,7 +764,7 @@ namespace
 	Db& CmdDb()
 	{
 		if (!g_cmd_db)
-			g_cmd_db = std::make_unique<Db>(g_cfg.db);
+			g_cmd_db = std::make_unique<Db>(g_cfg.db, std::chrono::seconds(15));
 		return *g_cmd_db;
 	}
 
@@ -793,6 +866,7 @@ namespace
 	// and retry record loads that failed.
 	void Reconcile()
 	{
+		RetryClaims();
 		ForEachOnlinePlayer([](AShooterPlayerController* pc)
 		{
 			const std::string sid = IdOf(pc);
@@ -1290,6 +1364,7 @@ namespace
 		if (n < 0)
 			return "Database error: " + db.LastError();
 
+		g_lost_claims.erase(sid);
 		auto it = g_players.find(sid);
 		if (it != g_players.end())
 		{
@@ -1650,6 +1725,7 @@ namespace
 		g_game_queue.Clear();
 		g_discord.Clear();
 		g_players.clear();
+		g_lost_claims.clear();
 		g_server_key.clear();
 	}
 }

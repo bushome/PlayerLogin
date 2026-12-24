@@ -158,6 +158,10 @@ plus a chat message and a notification. If the database doesn't answer at login,
 the player spawns normally and the record is applied in the background (in-world kick after 4 s;
 uploads are blocked while a kick is pending).
 
+If the database host doesn't answer at all, one login waits up to 5 s on the game thread; for the next 15 s logins go
+straight to the background check and commands report the error at once. A record write that fails is repeated every 5 s
+until the database takes it, also after the player has left, and never over a newer record. A server restart ends that.
+
 Obelisk upload marks the record in transit. Arrival on any server moves it there.
 
 While the player is online on the server that holds the record, the row's `name` (character name) and

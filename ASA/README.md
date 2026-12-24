@@ -145,6 +145,10 @@ After the engine's login checks, PlayerLogin queries the character and ban recor
 An unavailable record check blocks spawn and disconnects the player so they can retry. Background record writes,
 reconciliation and verification still run on the database worker.
 
+If the database host doesn't answer at all, one login waits up to 5 s on the game thread; logins and commands in the
+next 15 s are then refused at once instead of waiting again. A record write that fails is repeated every 5 s until the
+database takes it, also after the player has left, and never over a newer record. A server restart ends that.
+
 | Situation on login | Result |
 |---|---|
 | Banned | Spawn is blocked, and the login refusal dialog shows the configured ban reason |

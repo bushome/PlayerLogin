@@ -92,6 +92,7 @@ namespace
 	struct PlayerEntry
 	{
 		bool loaded = false;           // record query has come back
+		bool loading = false;          // record query is queued: one at a time, however long the database is away
 		bool kicked = false;           // ban or duplicate kick issued; never claim
 		// Pending kick: the reason is shown in-game first, then the player is disconnected.
 		// ASA's kick drops the client with a generic "lost connection" and no reason.
@@ -109,6 +110,7 @@ namespace
 		std::string row_server;
 		unsigned long long row_player_id = 0;
 		bool row_in_transit = false;
+		long long checked_at = 0;              // database time when the record was read
 		std::chrono::steady_clock::time_point joined_at = std::chrono::steady_clock::now();
 	};
 
@@ -129,6 +131,18 @@ namespace
 	std::unique_ptr<Db> g_cmd_db;     // game-thread connection for login and admin/RCON
 	Discord g_discord;
 	std::unordered_map<std::string, PlayerEntry> g_players; // keyed by lower-case EOS ID
+
+	// "This character now lives here", not written yet because the database failed. Kept until it is written, also
+	// after the player leaves: otherwise the record names the old server, this one refuses them as a duplicate, and
+	// the old one lets them create a second character.
+	struct LostClaim
+	{
+		unsigned long long player_id = 0;
+		std::string from;          // server the record named before, empty if there was none
+		long long checked_at = 0;  // database time when that was read
+		bool writing = false;
+	};
+	std::unordered_map<std::string, LostClaim> g_lost_claims; // game thread
 
 	// -----------------------------------------------------------------------------------------
 	// Small helpers
@@ -459,22 +473,65 @@ namespace
 			" player_id=COALESCE(VALUES(player_id), player_id), in_transit=0, last_seen=UNIX_TIMESTAMP()";
 	}
 
-	void PostClaim(const std::string& eos, unsigned long long player_id, const char* why)
+	void PostClaim(const std::string& eos, LostClaim claim, const char* why)
 	{
 		if (!g_worker)
 			return;
-		g_worker->Post([eos, player_id, why](Db& db)
+		g_lost_claims.erase(eos); // this one is newer
+		g_worker->Post([eos, claim, why](Db& db)
 		{
-			if (db.Exec(ClaimSql(db, eos, player_id)) < 0)
-				Log::GetLog()->error("Claim failed for {}: {}", eos, db.LastError());
-			else
+			if (db.Exec(ClaimSql(db, eos, claim.player_id)) >= 0)
+			{
 				Log::GetLog()->info("{} recorded on {} ({})", eos, g_server_key, why);
+				return;
+			}
+			Log::GetLog()->error("Claim failed for {}, trying again: {}", eos, db.LastError());
+			g_game_queue.Post([eos, claim] { g_lost_claims[eos] = claim; });
 		});
+	}
+
+	// Every 5 s: write claims that failed. Only over the record they were made from: if another server has recorded
+	// the player since, that is newer and stays.
+	void RetryClaims()
+	{
+		if (!g_worker)
+			return;
+		for (auto& [eos, claim] : g_lost_claims)
+		{
+			if (claim.writing)
+				continue;
+			claim.writing = true;
+			g_worker->Post([eos, claim](Db& db)
+			{
+				const std::string player = db.Esc(eos), here = db.Esc(g_server_key), from = db.Esc(claim.from);
+				const std::string pid = claim.player_id ? std::to_string(claim.player_id) : "NULL";
+				// The old server may still have been writing the logout when the record was read, hence the 10 s.
+				const bool ok = db.Exec("UPDATE characters SET server_key='" + here + "', player_id=COALESCE(" + pid
+					+ ", player_id), in_transit=0, last_seen=UNIX_TIMESTAMP() WHERE eos_id='" + player + "' AND (server_key='" + here
+					+ "' OR (server_key='" + from + "' AND last_seen<=" + std::to_string(claim.checked_at + 10) + "))") >= 0
+					&& db.Exec("INSERT IGNORE INTO characters (eos_id, server_key, player_id, in_transit, last_seen, created_at) VALUES ('"
+						+ player + "','" + here + "'," + pid + ",0,UNIX_TIMESTAMP(),UNIX_TIMESTAMP())") >= 0;
+				g_game_queue.Post([eos, ok]
+				{
+					const auto lost = g_lost_claims.find(eos);
+					if (lost == g_lost_claims.end())
+						return;
+					lost->second.writing = false;
+					if (!ok)
+						return;
+					g_lost_claims.erase(lost);
+					if (const auto it = g_players.find(eos); it != g_players.end())
+						it->second.written_name.clear(); // the name goes on the row that exists now
+					Log::GetLog()->info("Claim for {} written after the database came back", eos);
+				});
+			});
+		}
 	}
 
 	// Record (or re-record) a player here and update the cache.
 	void Claim(PlayerEntry& entry, const std::string& eos, unsigned long long player_id, const char* why)
 	{
+		LostClaim claim{ player_id, entry.has_row ? entry.row_server : std::string(), entry.checked_at };
 		entry.has_row = true;
 		entry.row_server = g_server_key;
 		entry.row_in_transit = false;
@@ -482,7 +539,7 @@ namespace
 			entry.row_player_id = player_id;
 		entry.written_name.clear();
 		entry.written_tribe.clear();
-		PostClaim(eos, player_id, why);
+		PostClaim(eos, std::move(claim), why);
 	}
 
 	// -----------------------------------------------------------------------------------------
@@ -533,7 +590,7 @@ namespace
 
 	// A fresh admission uses this before spawning. Players already in the world when the
 	// plugin starts use the background reconciliation path.
-	Gate ApplyRecord(const std::string& eos, AShooterPlayerController* pc, PlayerEntry& entry, const LoginResult& r, bool before_spawn)
+	Gate ApplyRecord(const std::string& eos, AShooterPlayerController* pc, PlayerEntry& entry, LoginResult r, bool before_spawn)
 	{
 		const auto pid = [&]
 		{
@@ -542,6 +599,19 @@ namespace
 		};
 
 		g_this_excluded = r.excluded;
+
+		// Their arrival here is still waiting to be written: go by that, not by the old record.
+		if (const auto lost = g_lost_claims.find(eos); lost != g_lost_claims.end())
+		{
+			if (!r.has_row || r.server == g_server_key || (r.server == lost->second.from && r.last_seen <= lost->second.checked_at + 10))
+			{
+				r.has_row = true;
+				r.server = g_server_key;
+				r.in_transit = false;
+			}
+			else
+				g_lost_claims.erase(lost); // recorded somewhere else since
+		}
 
 		entry.loaded = true;
 
@@ -560,6 +630,7 @@ namespace
 		entry.row_server = r.server;
 		entry.row_player_id = r.player_id;
 		entry.row_in_transit = r.in_transit;
+		entry.checked_at = r.now;
 
 		if (r.excluded)
 			return Gate::Spawn; // exempt server: no recording, no map lock
@@ -613,6 +684,7 @@ namespace
 		if (it == g_players.end())
 			return; // already logged out
 		AShooterPlayerController* pc = AsaApi::GetApiUtils().FindPlayerFromEOSID(ToF(eos));
+		it->second.loading = false;
 		if (!pc)
 			return;
 		if (!r.ok)
@@ -627,12 +699,7 @@ namespace
 	LoginResult FetchRecord(Db& db, const std::string& eos, const std::string& server)
 	{
 		const std::string player_key = db.Esc(eos);
-		const std::string server_key = player_key.empty() ? std::string{} : db.Esc(server);
-		if (player_key.empty() || server_key.empty())
-		{
-			Log::GetLog()->error("Could not prepare PlayerLogin record lookup for {}: {}", eos, db.LastError());
-			return {};
-		}
+		const std::string server_key = db.Esc(server); // a failed escape makes the query below fail
 
 		// Start with one row, so players without a character or active ban still get the exclusion and clock.
 		const auto rows = db.Query(
@@ -667,7 +734,8 @@ namespace
 
 	void QueueRecordLoad(const std::string& eos)
 	{
-		if (!g_worker)
+		const auto it = g_players.find(eos);
+		if (!g_worker || it == g_players.end() || std::exchange(it->second.loading, true))
 			return;
 		g_worker->Post([eos, server = g_server_key](Db& db)
 		{
@@ -682,7 +750,7 @@ namespace
 	Db& CmdDb()
 	{
 		if (!g_cmd_db)
-			g_cmd_db = std::make_unique<Db>(g_cfg.db);
+			g_cmd_db = std::make_unique<Db>(g_cfg.db, std::chrono::seconds(15));
 		return *g_cmd_db;
 	}
 
@@ -793,6 +861,7 @@ namespace
 	// and retry record loads that failed.
 	void Reconcile()
 	{
+		RetryClaims();
 		ForEachOnlinePlayer([](AShooterPlayerController* pc)
 		{
 			const std::string eos = EosOf(pc);
@@ -1304,6 +1373,7 @@ namespace
 		if (n < 0)
 			return "Database error: " + db.LastError();
 
+		g_lost_claims.erase(eos);
 		auto it = g_players.find(eos);
 		if (it != g_players.end())
 		{
@@ -1645,6 +1715,7 @@ namespace
 		g_game_queue.Clear();
 		g_discord.Clear();
 		g_players.clear();
+		g_lost_claims.clear();
 		g_server_key.clear();
 	}
 }

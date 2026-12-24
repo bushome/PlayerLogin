@@ -5,6 +5,7 @@
 #include "MysqlGuards.h"
 #include "PluginGuards.h"
 
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -33,7 +34,9 @@ namespace PlayerLogin
 	class Db
 	{
 	public:
-		explicit Db(DbConfig cfg) : cfg_(std::move(cfg)) {}
+		// pause: after a connection attempt that had to time out, fail at once for this long instead of waiting
+		// again. For the game thread. A server that refuses at once is tried again every time.
+		explicit Db(DbConfig cfg, std::chrono::seconds pause = {}) : cfg_(std::move(cfg)), pause_(pause) {}
 
 		Db(const Db&) = delete;
 		Db& operator=(const Db&) = delete;
@@ -43,6 +46,9 @@ namespace PlayerLogin
 		bool Connect()
 		{
 			conn_.reset();
+			const auto started = std::chrono::steady_clock::now();
+			if (started < paused_until_)
+				return false; // last_error_ still says why
 			PluginGuards::UniqueMysql connection(mysql_init(nullptr));
 			if (!connection)
 			{
@@ -68,6 +74,8 @@ namespace PlayerLogin
 				cfg_.database.c_str(), cfg_.port, nullptr, 0))
 			{
 				last_error_ = mysql_error(connection.get());
+				if (const auto now = std::chrono::steady_clock::now(); now - started >= std::chrono::seconds(1))
+					paused_until_ = now + pause_;
 				return false;
 			}
 			// All formatted timestamps are UTC, on every (re)connect.
@@ -76,10 +84,15 @@ namespace PlayerLogin
 			return true;
 		}
 
+		// A value that couldn't be escaped fails the statement it is for. Otherwise a connection that comes back in
+		// between would run it with an empty value, e.g. record a player on a server without a name.
 		std::string Esc(const std::string& in)
 		{
-			if (!conn_ && !Connect())
+			if (escape_failed_ || (!conn_ && !Connect()))
+			{
+				escape_failed_ = true;
 				return {};
+			}
 			std::string out(in.size() * 2 + 1, '\0');
 			const unsigned long n = mysql_real_escape_string(conn_.get(), out.data(), in.c_str(),
 				static_cast<unsigned long>(in.size()));
@@ -135,6 +148,8 @@ namespace PlayerLogin
 		// Runs a statement, reconnecting once if the server went away.
 		bool Run(const std::string& sql)
 		{
+			if (std::exchange(escape_failed_, false))
+				return false;
 			for (int attempt = 0; attempt < 2; ++attempt)
 			{
 				if (!conn_ && !Connect())
@@ -159,6 +174,9 @@ namespace PlayerLogin
 		DbConfig cfg_;
 		PluginGuards::UniqueMysql conn_;
 		std::string last_error_;
+		bool escape_failed_ = false;
+		std::chrono::seconds pause_;
+		std::chrono::steady_clock::time_point paused_until_{};
 	};
 
 	// Single background thread that owns the connection and runs jobs in order.
