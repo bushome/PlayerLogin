@@ -1078,49 +1078,67 @@ bool Hook_AShooterGameMode_HandleNewPlayer_Implementation(AShooterGameMode* _thi
 	if (!(g_alive && is_from_login && pc && !g_server_key.empty()))
 		return AShooterGameMode_HandleNewPlayer_Implementation_original(_this, pc, player_data, character, is_from_login);
 
-	const std::string sid = IdOf(pc);
-	if (sid.empty())
-		return AShooterGameMode_HandleNewPlayer_Implementation_original(_this, pc, player_data, character, is_from_login);
+	// After an error the player is let in, as when the database doesn't answer: the record is loaded in the background and
+	// no character can be created until it is.
+	std::string sid;
+	bool load_later = false;
+	const bool admitted = PluginGuards::Guarded("HandleNewPlayer", [&]
+		{
+			sid = IdOf(pc);
+			if (sid.empty())
+				return true;
 
-	PlayerEntry& entry = g_players[sid];
-	entry = PlayerEntry{};
-	entry.had_data_at_login = player_data != nullptr;
+			PlayerEntry& entry = g_players[sid];
+			entry = PlayerEntry{};
+			entry.had_data_at_login = player_data != nullptr;
 
-	std::string saved_name;
-	if (player_data && player_data->MyDataField())
-	{
-		saved_name = ToStd(player_data->MyDataField()->MyPlayerCharacterConfigField().PlayerCharacterName);
-		entry.data_player_id = player_data->MyDataField()->PlayerDataIDField();
-	}
-	entry.last_name = saved_name;
+			std::string saved_name;
+			if (player_data && player_data->MyDataField())
+			{
+				saved_name = ToStd(player_data->MyDataField()->MyPlayerCharacterConfigField().PlayerCharacterName);
+				entry.data_player_id = player_data->MyDataField()->PlayerDataIDField();
+			}
+			entry.last_name = saved_name;
 
-	// Decide before anything spawns: one primary-key lookup on the game thread (LAN, ~1 ms).
-	// If the database doesn't answer, fall back to the background load after spawning.
-	const LoginResult r = FetchRecord(CmdDb(), sid);
+			// Decide before anything spawns: one primary-key lookup on the game thread (LAN, ~1 ms).
+			// If the database doesn't answer, fall back to the background load after spawning.
+			const LoginResult r = FetchRecord(CmdDb(), sid);
 
-	if (g_discord.Enabled(Channel::Logins))
-	{
-		std::vector<std::string> join_lines{ std::string("[Character Here] ") + (entry.had_data_at_login ? "yes" : "no") };
-		if (r.ok && r.has_row && r.in_transit && r.server != g_server_key)
-			join_lines.push_back("[Arriving From] " + r.server + " (transfer)");
-		g_discord.Post(Channel::Logins, PlayerEvent("Joined", pc, sid, join_lines, saved_name));
-	}
-	if (!r.ok)
+			// The Discord message must not decide who gets in.
+			PluginGuards::Guarded("HandleNewPlayer (Discord)", [&]
+			{
+				if (!g_discord.Enabled(Channel::Logins))
+					return;
+				std::vector<std::string> join_lines{ std::string("[Character Here] ") + (entry.had_data_at_login ? "yes" : "no") };
+				if (r.ok && r.has_row && r.in_transit && r.server != g_server_key)
+					join_lines.push_back("[Arriving From] " + r.server + " (transfer)");
+				g_discord.Post(Channel::Logins, PlayerEvent("Joined", pc, sid, join_lines, saved_name));
+			}, [] {});
+			if (!r.ok)
+			{
+				load_later = true;
+				return true;
+			}
+
+			const Gate gate = ApplyRecord(sid, pc, g_players[sid], r, true);
+			if (gate == Gate::Block)
+			{
+				// Banned, or a duplicate copy of a character recorded elsewhere: never spawn it.
+				// Hold them on the character creation screen; ProcessKicks shows the reason and disconnects.
+				// (Never the download screen: that's left to the game's own transfer flow.)
+				Log::GetLog()->info("Spawn blocked for {} at login", sid);
+				pc->ClientShowCharacterCreationUI(false);
+				return false;
+			}
+			return true;
+		}, [&] { load_later = !sid.empty(); return true; });
+	if (!admitted)
+		return false;
+	if (load_later)
 	{
 		const bool result = AShooterGameMode_HandleNewPlayer_Implementation_original(_this, pc, player_data, character, is_from_login);
-		QueueRecordLoad(sid);
+		PluginGuards::Guarded("HandleNewPlayer (loading later)", [&] { QueueRecordLoad(sid); }, [] {});
 		return result;
-	}
-
-	const Gate gate = ApplyRecord(sid, pc, g_players[sid], r, true);
-	if (gate == Gate::Block)
-	{
-		// Banned, or a duplicate copy of a character recorded elsewhere: never spawn it.
-		// Hold them on the character creation screen; ProcessKicks shows the reason and disconnects.
-		// (Never the download screen: that's left to the game's own transfer flow.)
-		Log::GetLog()->info("Spawn blocked for {} at login", sid);
-		pc->ClientShowCharacterCreationUI(false);
-		return false;
 	}
 
 	// Normal game flow from here, including its own download screen during a transfer.
@@ -1131,60 +1149,71 @@ bool Hook_AShooterGameMode_HandleNewPlayer_Implementation(AShooterGameMode* _thi
 
 void Hook_AShooterGameMode_Logout(AShooterGameMode* _this, AController* exiting)
 {
-	if (g_alive && exiting)
-	{
-		const std::string sid = IdOf(exiting);
-		auto it = g_players.find(sid);
-		if (it != g_players.end())
+	PluginGuards::Guarded("Logout", [&]
 		{
-			const PlayerEntry& entry = it->second;
-			if (g_discord.Enabled(Channel::Logins))
-				g_discord.Post(Channel::Logins, PlayerEvent("Left", static_cast<AShooterPlayerController*>(exiting), sid,
-					{ "[Session] " + Duration(std::chrono::steady_clock::now() - entry.joined_at) }, entry.last_name));
-			if (!g_this_excluded && entry.has_row && entry.row_server == g_server_key && g_worker)
+			if (g_alive && exiting)
 			{
-				// Touch last_seen so the verification grace window starts at logout.
-				g_worker->Post([sid](Db& db)
+				const std::string sid = IdOf(exiting);
+				// Whatever happens below, the player is gone.
+				struct Forget { const std::string& id; ~Forget() { g_players.erase(id); } } forget{ sid };
+				auto it = g_players.find(sid);
+				if (it != g_players.end())
 				{
-					db.Exec("UPDATE characters SET last_seen=UNIX_TIMESTAMP() WHERE steam_id='" + db.Esc(sid)
-						+ "' AND server_key='" + db.Esc(g_server_key) + "'");
-				});
+					const PlayerEntry& entry = it->second;
+					if (g_discord.Enabled(Channel::Logins))
+						g_discord.Post(Channel::Logins, PlayerEvent("Left", static_cast<AShooterPlayerController*>(exiting), sid,
+							{ "[Session] " + Duration(std::chrono::steady_clock::now() - entry.joined_at) }, entry.last_name));
+					if (!g_this_excluded && entry.has_row && entry.row_server == g_server_key && g_worker)
+					{
+						// Touch last_seen so the verification grace window starts at logout.
+						g_worker->Post([sid](Db& db)
+						{
+							db.Exec("UPDATE characters SET last_seen=UNIX_TIMESTAMP() WHERE steam_id='" + db.Esc(sid)
+								+ "' AND server_key='" + db.Esc(g_server_key) + "'");
+						});
+					}
+				}
 			}
-			g_players.erase(it);
-		}
-	}
+		}, [] {});
 	AShooterGameMode_Logout_original(_this, exiting);
 }
 
 void Hook_AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation(AShooterPlayerState* _this,
 	FPrimalPlayerCharacterConfigStructReplicated* config)
 {
-	AShooterPlayerController* pc = (g_alive && _this) ? _this->GetShooterController() : nullptr;
-	if (pc && !g_this_excluded)
-	{
-		const std::string sid = IdOf(pc);
-		auto it = g_players.find(sid);
-
-		if (it == g_players.end() || !it->second.loaded)
+	// After an error the character is not created: a second one could not be told from the first.
+	const bool allowed = PluginGuards::Guarded("ServerRequestCreateNewPlayer", [&]
 		{
-			// false = back to character creation (true would open "Download ARK Survivor").
-			pc->ClientShowCharacterCreationUI(false);
-			// Notify after the screen change; sent with it, the message flashes and is gone.
-			DelayedNotify(sid, g_cfg.msg.record_loading, 2);
-			return; // blocked until we know where their character is
-		}
+			AShooterPlayerController* pc = (g_alive && _this) ? _this->GetShooterController() : nullptr;
+			if (pc && !g_this_excluded)
+			{
+				const std::string sid = IdOf(pc);
+				auto it = g_players.find(sid);
 
-		const PlayerEntry& entry = it->second;
-		if (entry.has_row && entry.row_server != g_server_key)
-		{
-			Log::GetLog()->info("Blocked character creation for {} (recorded on {})", sid, entry.row_server);
-			g_discord.Post(Channel::Duplicates, PlayerEvent("Character creation blocked", pc, sid,
-				{ "[Registered On] " + entry.row_server }));
-			pc->ClientShowCharacterCreationUI(false); // back to character creation
-			DelayedNotify(sid, Replace(g_cfg.msg.creation_blocked, "{server}", entry.row_server), 2);
-			return;
-		}
-	}
+				if (it == g_players.end() || !it->second.loaded)
+				{
+					// false = back to character creation (true would open "Download ARK Survivor").
+					pc->ClientShowCharacterCreationUI(false);
+					// Notify after the screen change; sent with it, the message flashes and is gone.
+					DelayedNotify(sid, g_cfg.msg.record_loading, 2);
+					return false; // blocked until we know where their character is
+				}
+
+				const PlayerEntry& entry = it->second;
+				if (entry.has_row && entry.row_server != g_server_key)
+				{
+					Log::GetLog()->info("Blocked character creation for {} (recorded on {})", sid, entry.row_server);
+					g_discord.Post(Channel::Duplicates, PlayerEvent("Character creation blocked", pc, sid,
+						{ "[Registered On] " + entry.row_server }));
+					pc->ClientShowCharacterCreationUI(false); // back to character creation
+					DelayedNotify(sid, Replace(g_cfg.msg.creation_blocked, "{server}", entry.row_server), 2);
+					return false;
+				}
+			}
+			return true;
+		}, [] { return false; });
+	if (!allowed)
+		return;
 
 	AShooterPlayerState_ServerRequestCreateNewPlayer_Implementation_original(_this, config);
 	// The new character is recorded by Reconcile once its pawn exists.
@@ -1195,52 +1224,73 @@ void Hook_AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implemen
 {
 	// A player waiting to be kicked (duplicate copy or ban) must not upload: uploading a duplicate
 	// copy is exactly the dupe this plugin exists to stop. This is the one case where the hook blocks.
-	if (g_alive && _this)
-	{
-		auto pending = g_players.find(IdOf(_this));
-		if (pending != g_players.end() && pending->second.kicked)
+	const bool blocked = PluginGuards::Guarded("ServerUploadCurrentCharacterAndItems", [&]
 		{
-			Log::GetLog()->warn("Blocked upload from {} (pending kick)", pending->first);
-			return;
-		}
-	}
+			if (g_alive && _this)
+			{
+				auto pending = g_players.find(IdOf(_this));
+				if (pending != g_players.end() && pending->second.kicked)
+				{
+					Log::GetLog()->warn("Blocked upload from {} (pending kick)", pending->first);
+					return true;
+				}
+			}
+			return false;
+		}, [] { return false; });
+	if (blocked)
+		return;
 
 	// Build the Discord event before the upload runs: the upload removes the character from the
 	// world, after which its name can no longer be read.
 	std::string upload_event;
-	const std::string sid = (g_alive && _this) ? IdOf(_this) : std::string();
-	if (!sid.empty())
-		upload_event = PlayerEvent("Character uploaded", _this, sid, { "[From] " + g_server_key });
+	std::string sid;
+	TWeakObjectPtr<AShooterPlayerController> controller;
+	PluginGuards::Guarded("ServerUploadCurrentCharacterAndItems (before)", [&]
+		{
+			if (!g_alive || !_this)
+				return;
+			sid = IdOf(_this);
+			if (sid.empty())
+				return;
+			controller = GetWeakReference(_this);
+			upload_event = PlayerEvent("Character uploaded", _this, sid, { "[From] " + g_server_key });
+		}, [] {});
 
 	AShooterPlayerController_ServerUploadCurrentCharacterAndItems_Implementation_original(_this, inventory);
 
-	if (!g_alive || !_this || sid.empty())
-		return;
+	PluginGuards::Guarded("ServerUploadCurrentCharacterAndItems (after)", [&]
+		{
+			if (!g_alive || sid.empty())
+				return;
+			auto* player = controller.Get();
+			if (!player)
+				return;
 
-	// This function runs more than once per obelisk transfer (e.g. an items pass before the
-	// character itself). Only the call that actually took the character out of the world is the
-	// upload; if the character is still here, nothing was uploaded.
-	if (_this->GetPlayerCharacter())
-		return;
+			// This function runs more than once per obelisk transfer (e.g. an items pass before the
+			// character itself). Only the call that actually took the character out of the world is the
+			// upload; if the character is still here, nothing was uploaded.
+			if (player->GetPlayerCharacter())
+				return;
 
-	g_discord.Post(Channel::Transfers, upload_event);
+			g_discord.Post(Channel::Transfers, upload_event);
 
-	if (g_this_excluded || !g_worker)
-		return;
+			if (g_this_excluded || !g_worker)
+				return;
 
-	auto it = g_players.find(sid);
-	if (it == g_players.end() || !it->second.has_row || it->second.row_server != g_server_key)
-		return;
+			auto it = g_players.find(sid);
+			if (it == g_players.end() || !it->second.has_row || it->second.row_server != g_server_key)
+				return;
 
-	// Observer only: mark the record in transit so verification leaves it alone until the
-	// character arrives somewhere. If the upload failed, the next login here clears the flag.
-	it->second.row_in_transit = true;
-	g_worker->Post([sid](Db& db)
-	{
-		db.Exec("UPDATE characters SET in_transit=1, last_seen=UNIX_TIMESTAMP() WHERE steam_id='" + db.Esc(sid)
-			+ "' AND server_key='" + db.Esc(g_server_key) + "'");
-		Log::GetLog()->info("{} uploaded from {} (in transit)", sid, g_server_key);
-	});
+			// Observer only: mark the record in transit so verification leaves it alone until the
+			// character arrives somewhere. If the upload failed, the next login here clears the flag.
+			it->second.row_in_transit = true;
+			g_worker->Post([sid](Db& db)
+			{
+				db.Exec("UPDATE characters SET in_transit=1, last_seen=UNIX_TIMESTAMP() WHERE steam_id='" + db.Esc(sid)
+					+ "' AND server_key='" + db.Esc(g_server_key) + "'");
+				Log::GetLog()->info("{} uploaded from {} (in transit)", sid, g_server_key);
+			});
+		}, [] {});
 }
 
 // ---------------------------------------------------------------------------------------------
