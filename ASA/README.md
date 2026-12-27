@@ -157,6 +157,8 @@ database takes it, also after the player has left, and never over a newer record
 | Recorded here | Normal login; record refreshed, in-transit cleared |
 | Recorded elsewhere, has a character here | Duplicate copy: never spawns. Held on character creation; "Login refused" dialog with "registered on X", OK returns them to the main menu (server kick ~23 s later if left open) |
 | Recorded elsewhere, no character here | Normal flow, no message (they may be arriving by transfer). Downloading a transferred character works (record moves here); creating a character is refused and returns them to the creation screen with the "last seen on X" message |
+| Recorded elsewhere and in transit, character here now but not when they last joined | Their own character: the download finished, but they left before spawning. Recorded here, normal login. Remembered in `arrivals-<server key>.json` next to the plugin, so it also works after a restart or crash of the map |
+| Database away | Never spawns. Held on character creation with "Character records are temporarily unavailable", OK returns them to the main menu |
 
 The plugin never opens the "Download ARK Survivor" screen itself; that only appears through the game's own transfer flow.
 

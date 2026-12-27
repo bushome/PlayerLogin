@@ -149,6 +149,7 @@ The record is checked at login, before the character spawns (one primary-key que
 | Recorded here | Normal login; record refreshed, in-transit cleared |
 | Recorded elsewhere, has a character here | Duplicate copy: never spawns; kicked ~2 s after joining with "registered on X" in ASE's "Kicked" dialog |
 | Recorded elsewhere, no character here | Normal flow, no message (they may be arriving by transfer). Downloading a transferred character works (record moves here); creating a character is refused and returns them to the creation screen with the "last seen on X" message |
+| Recorded elsewhere and in transit, character here now but not when they last joined | Their own character: the download finished, but they left before spawning. Recorded here, normal login. Remembered in `arrivals-<server key>.json` next to the plugin, so it also works after a restart or crash of the map |
 
 The plugin never opens the "Download ARK Survivor" screen itself; that only appears through the game's own transfer flow.
 

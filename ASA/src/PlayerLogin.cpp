@@ -28,6 +28,7 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -143,6 +144,10 @@ namespace
 		bool writing = false;
 	};
 	std::unordered_map<std::string, LostClaim> g_lost_claims; // game thread
+	// Players who joined without a character here (and when, local time), until one of theirs is recorded here. If they
+	// come back with one while their record is still in transit, it was downloaded here and never recorded: they left
+	// before spawning, or this map went down first. Game thread.
+	std::map<std::string, long long> g_joined_without_character;
 
 	// -----------------------------------------------------------------------------------------
 	// Small helpers
@@ -472,6 +477,65 @@ namespace
 			" player_id=COALESCE(VALUES(player_id), player_id), in_transit=0, last_seen=UNIX_TIMESTAMP()";
 	}
 
+	// Kept in a file next to the plugin, so a restart or crash of this map doesn't lose it, also while the database is away.
+	fs::path ArrivalsPath()
+	{
+		std::string name = g_server_key;
+		for (char& c : name)
+			if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_')
+				c = '_';
+		return PluginDir() / ("arrivals-" + name + ".json");
+	}
+
+	constexpr long long kArrivalMaxAge = 30LL * 86400;
+
+	void SaveArrivals()
+	{
+		if (g_server_key.empty())
+			return; // saved once the server key is known
+		static bool failed = false;
+		try
+		{
+			const fs::path path = ArrivalsPath();
+			fs::path temp = path;
+			temp += ".tmp";
+			{
+				std::ofstream out(temp, std::ios::trunc);
+				out.exceptions(std::ios::badbit | std::ios::failbit);
+				out << nlohmann::json(g_joined_without_character).dump(1);
+			}
+			fs::rename(temp, path);
+			failed = false;
+		}
+		catch (const std::exception& e)
+		{
+			if (!std::exchange(failed, true))
+				Log::GetLog()->error("PlayerLogin: the arrivals file can't be written: {}", e.what());
+		}
+	}
+
+	void LoadArrivals()
+	{
+		try
+		{
+			std::ifstream in(ArrivalsPath());
+			if (in)
+				for (const auto& [id, at] : nlohmann::json::parse(in).get<std::map<std::string, long long>>())
+					if (std::time(nullptr) - at < kArrivalMaxAge)
+						g_joined_without_character.emplace(id, at);
+		}
+		catch (const std::exception& e)
+		{
+			Log::GetLog()->error("PlayerLogin: the arrivals file can't be read, starting without it: {}", e.what());
+		}
+	}
+
+	void ForgetArrival(const std::string& id)
+	{
+		if (g_joined_without_character.erase(id))
+			SaveArrivals();
+	}
+
 	void PostClaim(const std::string& eos, LostClaim claim, const char* why)
 	{
 		if (!g_worker)
@@ -482,6 +546,7 @@ namespace
 			if (db.Exec(ClaimSql(db, eos, claim.player_id)) >= 0)
 			{
 				Log::GetLog()->info("{} recorded on {} ({})", eos, g_server_key, why);
+				g_game_queue.Post([eos] { ForgetArrival(eos); });
 				return;
 			}
 			Log::GetLog()->error("Claim failed for {}, trying again: {}", eos, db.LastError());
@@ -550,6 +615,7 @@ namespace
 					if (!ok)
 						return;
 					g_lost_claims.erase(lost);
+					ForgetArrival(eos);
 					if (const auto it = g_players.find(eos); it != g_players.end())
 						it->second.written_name.clear(); // the name goes on the row that exists now
 					Log::GetLog()->info("Claim for {} written after the database came back", eos);
@@ -692,6 +758,17 @@ namespace
 		}
 
 		// Recorded somewhere else.
+		const auto joined = g_joined_without_character.find(eos);
+		// Joined after the upload (compared in database time): an old copy from a restored save doesn't pass for the real one.
+		if (entry.had_data_at_login && entry.row_in_transit && joined != g_joined_without_character.end()
+			&& joined->second + (r.now - std::time(nullptr)) + 60 >= r.last_seen
+			&& (!entry.row_player_id || !entry.data_player_id || entry.row_player_id == entry.data_player_id))
+		{
+			// On its way, and it wasn't here when they last joined: the download finished, but they were gone before
+			// they spawned (crash, lost connection, database away). Their own character, not a copy.
+			Claim(entry, eos, pid(), "transfer arrival, left before spawning");
+			return Gate::Spawn;
+		}
 		if (entry.had_data_at_login)
 		{
 			// A copy of their character exists here (old save, restored archive): duplicate.
@@ -1128,15 +1205,30 @@ bool Hook_AShooterGameMode_HandleNewPlayer_Implementation(AShooterGameMode* _thi
 			{
 				Log::GetLog()->error("PlayerLogin admission lookup failed for {}: {}", eos, error.what());
 			}
-			if (!record.ok)
+			if (!record.ok && !IsEosId(eos))
 			{
 				refuse_unchecked(eos);
 				return false;
+			}
+			if (!player_data)
+			{
+				g_joined_without_character[eos] = std::time(nullptr);
+				SaveArrivals();
 			}
 
 			PlayerEntry& entry = g_players[eos];
 			entry = PlayerEntry{};
 			entry.had_data_at_login = player_data != nullptr;
+			if (!record.ok)
+			{
+				// Held on the creation screen with the reason, like a ban. A plain kick this early doesn't reach the
+				// client: someone arriving by transfer stayed on the download screen until the connection timed out.
+				Log::GetLog()->warn("Spawn blocked without a character record check for {}", eos);
+				entry.spawn_blocked = true;
+				ScheduleKick(eos, pc, kAdmissionUnavailable);
+				pc->ClientShowCharacterCreationUI(false);
+				return false;
+			}
 
 			std::string saved_name;
 			if (player_data && player_data->MyDataField())
@@ -1542,6 +1634,7 @@ namespace
 			g_server_key = key;
 		else
 			g_server_key = MapName();
+		LoadArrivals();
 
 		g_profile_dir = ResolveProfileDir();
 
@@ -1798,6 +1891,7 @@ namespace
 		g_discord.Clear();
 		g_players.clear();
 		g_lost_claims.clear();
+		g_joined_without_character.clear();
 		g_server_key.clear();
 	}
 }
