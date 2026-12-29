@@ -803,6 +803,8 @@ namespace
 		ApplyRecord(eos, pc, it->second, r, false);
 	}
 
+	std::atomic<bool> g_load_failing{ false }; // the last record load failed, already logged. Game thread and worker.
+
 	LoginResult FetchRecord(Db& db, const std::string& eos, const std::string& server)
 	{
 		const std::string player_key = db.Esc(eos);
@@ -818,9 +820,13 @@ namespace
 			" LEFT JOIN bans AS b ON b.eos_id='" + player_key + "' AND (b.expires=0 OR b.expires>UNIX_TIMESTAMP())");
 		if (!rows || rows->empty())
 		{
-			Log::GetLog()->error("Record load failed for {}: {}", eos, db.LastError());
+			if (!g_load_failing.exchange(true))
+				Log::GetLog()->error("Record load failed for {}, trying again (not logged) until the database answers: {}", eos, db.LastError());
 			return {};
 		}
+
+		if (g_load_failing.exchange(false))
+			Log::GetLog()->info("Player records can be read again");
 
 		const DbRow& row = rows->front();
 		LoginResult record;
