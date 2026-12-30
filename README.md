@@ -23,8 +23,13 @@ Cluster character location tracking for ARK servers: one character per player ac
 cluster, duplicate prevention, timed/permanent bans and `LastSeen` lookups, backed by MariaDB.
 Discord webhook logging for logins, transfers, blocked duplicates and moderation.
 
-**Status: complete.** Both versions are tested and running in production. This software will receive only bug fixes for future game state version updates.
+**Status: complete.** Both versions are tested and running in production.
 No new feature sets will be added beyond what is presented here. 
+
+**Last maintenance release before the server API's fmt/spdlog update.** Version 1.4 works on every API version and
+fork that uses the old spdlog 0.16 / fmt 4.1, and stays available under Releases. The updated API is planned to keep
+loading plugins built for the old one. Once the next version of this plugin is out, 1.4 is marked as deprecated and
+gets no more patches.
 
 | Folder | Game | Server API (submodule) | Player key |
 |---|---|---|---|
